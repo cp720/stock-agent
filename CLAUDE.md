@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-An AI-powered multi-agent stock trading system that analyzes equities using technical and fundamental analysis, then sends trade recommendations via webhook. All trading is **paper trading only** (Alpaca paper mode).
+An AI-powered multi-agent stock trading system that analyzes equities using technical and fundamental analysis, then executes trades directly via Alpaca. All trading is **paper trading only** (Alpaca paper mode).
 
 ## Architecture
 
@@ -19,7 +19,7 @@ watchlist.py         ← Static fallback watchlist (used if screener returns 0 r
 
 ### Agent Team (Agno framework)
 - **Portfolio Management Team** (`pm_agent.py`) — `agno.team.Team`, model: `gpt-4.1`
-  - Coordinates sub-agents, checks account/portfolio, applies risk math, executes trades via Alpaca, fires n8n webhook
+  - Coordinates sub-agents, checks account/portfolio, applies risk math, executes trades via Alpaca
 - **Fundamental Analyst** (`fundamental_analyst.py`) — `agno.agent.Agent`, model: `gpt-4.1`
   - Uses `YFinanceTools` for valuation ratios, earnings, news, analyst consensus; outputs score 1–10
 - **Technical Analyst** (`technical_analyst.py`) — `agno.agent.Agent`, model: `gpt-4.1`
@@ -185,10 +185,6 @@ The PM agent calls `get_portfolio_risk_assessment()` in Phase 2 to get a compreh
 
 Risk flags are **advisory only** — they inform the PM agent's sizing and decision logic in Phase 3 but do not hard-block any action.
 
-## Notifications
-
-Trade recommendations and execution results are sent via **n8n webhook** using `send_n8n_notification()` in `pm_agent.py`. The webhook payload includes `execution_status`, `order_id`, and `filled_price`.
-
 ## Trade Journal / P&L Tracker
 
 Every decision (BUY, SELL, HOLD, skipped, failed) is automatically logged to a SQLite database at `data/trade_journal.db` using Peewee ORM. Signal attribution data (all technical indicators, fundamental score, news sentiment) is captured via the `log_trade_signals` tool in Phase 6.
@@ -215,4 +211,3 @@ Use whichever is active; both should have the required packages.
 
 - **Paper trading only** — `TradingClient(..., paper=True)` is hardcoded
 - API keys must never be committed; they live in `.env` (gitignored)
-- The n8n webhook URL in `pm_agent.py` is a test webhook endpoint

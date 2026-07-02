@@ -13,7 +13,6 @@ os.environ.setdefault("ALPACA_API_SECRET", "TEST_ALPACA_SECRET")
 os.environ.setdefault("ALPACA_TRADING_API_KEY", "TEST_TRADING_KEY")
 os.environ.setdefault("ALPACA_TRADING_SECRET", "TEST_TRADING_SECRET")
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-openai-key")
-os.environ.setdefault("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/test")
 
 import numpy as np
 import pandas as pd

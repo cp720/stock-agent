@@ -115,7 +115,7 @@ def save_recommendation(
     Returns:
         str: A confirmation message indicating the recommendation was saved.
     """
-    webhook_result = f"Recommendation saved: {action} {ticker} (status: {execution_status})."
+    result_message = f"Recommendation saved: {action} {ticker} (status: {execution_status})."
 
     # --- Auto-log trade decision to journal ---
     if JOURNAL_ENABLED:
@@ -161,7 +161,7 @@ def save_recommendation(
                     OpenPosition.create(
                         ticker=ticker,
                         status='open',
-                        entry_date=datetime.now(timezone.utc),
+                        entry_date=datetime.utcnow(),
                         entry_price=fp,
                         entry_qty=quantity,
                         entry_decision=decision,
@@ -182,7 +182,7 @@ def save_recommendation(
         except Exception as e:
             logger.error("Failed to log trade decision: %s", e)
 
-    return webhook_result
+    return result_message
 
 
 # --- Alpaca account tools ---
@@ -1059,7 +1059,7 @@ trading_team = Team(
 )
 
 def run_single(ticker: str):
-    """Analyze a single ticker and send a trade recommendation via n8n."""
+    """Analyze a single ticker and generate a trade recommendation."""
     trading_team.print_response(
         f"Analyze {ticker}. Should I buy, sell, or hold?",
         stream=True
