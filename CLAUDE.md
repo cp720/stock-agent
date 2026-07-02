@@ -101,6 +101,7 @@ After the PM agent decides BUY/SELL/HOLD, it executes trades via `execute_trade(
 
 - **Market hours check** — orders only submitted when market is open
 - **No short selling** — SELL orders skipped if position not held
+- **Same-ticker add cooldown** — no second BUY of a ticker within `ADD_COOLDOWN_DAYS` (1 ET trading day, counted from ET midnight). Signals come from daily bars, so intraday re-runs would otherwise re-buy the same names on the same information (including re-entering a position that just stopped out). Enforced twice: `run_watchlist()` drops these tickers via `_filter_recent_buys()` **before any analyst LLM runs** (saves the full analysis cost), and `execute_trade()` blocks the order as a backstop (also covers `run_single()`). Checked against Alpaca's filled BUY orders, not the journal. Accepted trade-off: a position bought this morning gets no afternoon SELL/CRITICAL_RISK re-evaluation — its broker-side bracket still protects it.
 - **Max position size** — no single position > 15% of total equity (`MAX_POSITION_PCT`)
 - **Daily trade limit** — max 10 trades per day (`MAX_DAILY_TRADES`)
 - **Protective bracket on every BUY** — each BUY is submitted as an Alpaca **bracket order**: a market entry plus two OCO exit legs that live broker-side (see [Exit Management](#exit-management))

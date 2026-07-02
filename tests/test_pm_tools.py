@@ -9,6 +9,7 @@ All Alpaca API calls are mocked. JOURNAL_ENABLED is patched to False to
 skip the drawdown DB query (tested separately in test_trade_journal.py).
 """
 import pytest
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pm_agent
@@ -319,3 +320,70 @@ class TestExecuteTradeSafeguards:
         assert "skipped" in result
         assert "max allocation" in result.lower() or "allocation" in result.lower()
         mock_client.submit_order.assert_not_called()
+
+    def test_buy_within_add_cooldown_skips_order(self):
+        """A filled BUY for the ticker earlier in the cooldown window → BUY skipped."""
+        earlier_buy = MagicMock()
+        earlier_buy.symbol = "AAPL"
+        earlier_buy.filled_at = datetime.now()
+
+        mock_client = MagicMock()
+        mock_client.get_clock.return_value = self._mock_clock(is_open=True)
+        # First get_orders call = daily-limit check (no fills today yet);
+        # second = the cooldown lookup, which finds this morning's BUY.
+        mock_client.get_orders.side_effect = [[], [earlier_buy]]
+
+        with patch.object(pm_agent, "alpaca_trading_client", mock_client):
+            result = execute_trade.entrypoint("AAPL", "BUY", 10)
+
+        assert "skipped" in result
+        assert "cooldown" in result.lower()
+        mock_client.submit_order.assert_not_called()
+
+
+# ===========================================================================
+# Add-cooldown helper tests
+# ===========================================================================
+
+class TestAddCooldownHelpers:
+
+    def _order(self, symbol: str, filled: bool):
+        o = MagicMock()
+        o.symbol = symbol
+        o.filled_at = datetime.now() if filled else None
+        return o
+
+    def test_unfilled_buys_do_not_count(self):
+        """Canceled/expired BUY orders (filled_at=None) never trigger the cooldown."""
+        mock_client = MagicMock()
+        mock_client.get_orders.return_value = [
+            self._order("NVDA", filled=False),
+            self._order("AMD", filled=True),
+        ]
+        with patch.object(pm_agent, "alpaca_trading_client", mock_client):
+            bought = pm_agent._tickers_bought_since(datetime.now())
+        assert bought == {"AMD"}
+
+    def test_filter_recent_buys_drops_bought_tickers(self):
+        mock_client = MagicMock()
+        mock_client.get_orders.return_value = [self._order("NVDA", filled=True)]
+        with patch.object(pm_agent, "alpaca_trading_client", mock_client):
+            result = pm_agent._filter_recent_buys(["NVDA", "AAPL", "TSLA"])
+        assert result == ["AAPL", "TSLA"]
+
+    def test_filter_passes_watchlist_through_when_no_recent_buys(self):
+        mock_client = MagicMock()
+        mock_client.get_orders.return_value = []
+        with patch.object(pm_agent, "alpaca_trading_client", mock_client):
+            result = pm_agent._filter_recent_buys(["NVDA", "AAPL"])
+        assert result == ["NVDA", "AAPL"]
+
+    def test_cooldown_lookup_fails_open_on_api_error(self):
+        """An Alpaca API failure must not veto trading — returns empty set."""
+        from alpaca.common.exceptions import APIError
+
+        mock_client = MagicMock()
+        mock_client.get_orders.side_effect = APIError('{"code": 42, "message": "boom"}')
+        with patch.object(pm_agent, "alpaca_trading_client", mock_client):
+            bought = pm_agent._tickers_bought_since(datetime.now())
+        assert bought == set()

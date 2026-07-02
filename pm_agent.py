@@ -15,6 +15,7 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 from alpaca.trading.requests import (
     MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
     TakeProfitRequest, StopLossRequest,
@@ -50,6 +51,18 @@ alpaca_data_client = StockHistoricalDataClient(ALPACA_API_KEY, ALPACA_SECRET_KEY
 # --- Trade Execution Safeguards ---
 MAX_POSITION_PCT = 0.15       # No single position > 15% of total equity
 MAX_DAILY_TRADES = 10         # Max 10 executed trades per calendar day
+
+# --- Same-ticker Add Cooldown ---
+# Signals come from DAILY bars, so a ticker that scores BUY at 10:00 will score BUY
+# again at 14:30 on the same information — without a cooldown, every intraday re-run
+# pyramids further into the same name (and can re-buy a position that just stopped
+# out). No second BUY of a ticker is allowed within this many ET trading days,
+# counted from ET midnight (day-granular, so yesterday's 10:00 buy never blocks
+# this morning's entry). Enforced twice: run_watchlist() drops these tickers before
+# any analyst LLM call (cost), and execute_trade() blocks the order (backstop —
+# also covers run_single(), which skips the watchlist filter).
+ADD_COOLDOWN_DAYS = 1          # 1 = no second BUY of the same ticker per ET day
+_ET_TZ = ZoneInfo("America/New_York")
 
 # --- Broker-exit Reconciliation ---
 # Broker-side bracket legs (stop-loss/take-profit) fill without this program running,
@@ -370,6 +383,60 @@ def get_portfolio_risk_assessment() -> dict:
         }
 
 
+# --- Same-ticker Add Cooldown helpers ---
+
+def _add_cooldown_cutoff() -> datetime:
+    """Start of the add-cooldown window: ET midnight, ADD_COOLDOWN_DAYS-1 days back.
+
+    Day-granular by design — a rolling 24h window would block a 9:45 entry because
+    of yesterday's 10:00 buy, which is not the churn this guard exists to stop.
+    """
+    midnight_et = datetime.now(_ET_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight_et - timedelta(days=ADD_COOLDOWN_DAYS - 1)
+
+
+def _tickers_bought_since(cutoff: datetime, symbols: Optional[list] = None) -> set:
+    """Symbols with a FILLED BUY order at Alpaca since `cutoff`.
+
+    Reads broker order history rather than the trade journal — Alpaca is the source
+    of truth and catches buys the journal missed. Fails open (empty set, logged):
+    consistent with the daily-trade-limit guard, an API hiccup should not silently
+    veto trading.
+    """
+    try:
+        orders = alpaca_trading_client.get_orders(filter=GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED,
+            side=OrderSide.BUY,
+            after=cutoff,
+            symbols=symbols,
+            limit=500,
+        ))
+        return {o.symbol for o in orders if o.filled_at is not None}
+    except APIError as e:
+        logger.warning("Add-cooldown check failed: %s — proceeding without it.", e.message)
+        return set()
+
+
+def _filter_recent_buys(watchlist: list) -> list:
+    """Drop tickers already bought within the add cooldown BEFORE any analysis.
+
+    Saves the full analyst-team LLM cost for names the execute_trade cooldown guard
+    would reject anyway. Trade-off (accepted): a position bought this morning gets no
+    afternoon SELL/CRITICAL_RISK re-evaluation — its broker-side bracket still
+    protects it.
+    """
+    bought = _tickers_bought_since(_add_cooldown_cutoff())
+    if not bought:
+        return watchlist
+    skipped = [t for t in watchlist if t in bought]
+    if skipped:
+        logger.info(
+            "Add cooldown (%d day(s)): skipping %s — already bought this window.",
+            ADD_COOLDOWN_DAYS, ", ".join(skipped),
+        )
+    return [t for t in watchlist if t not in bought]
+
+
 # --- Trade Execution Tool ---
 
 @tool(show_result=True)
@@ -378,6 +445,7 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
     Execute a paper trade via Alpaca. Enforces safeguards before submitting:
       - Market must be open
       - SELL orders require an existing position (no short selling)
+      - No second BUY of the same ticker within the add cooldown (1 ET trading day)
       - No single position may exceed 15% of total equity
       - Maximum 10 trades per day
 
@@ -434,6 +502,17 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
         if quantity > held_qty:
             logger.info("Requested SELL qty %d exceeds held %d for %s — capping.", quantity, held_qty, ticker)
             quantity = held_qty
+
+    # --- BUY guard: same-ticker add cooldown ---
+    if action == "BUY":
+        cutoff = _add_cooldown_cutoff()
+        if ticker in _tickers_bought_since(cutoff, symbols=[ticker]):
+            return (
+                f"execution_status: skipped | "
+                f"execution_note: BUY for {ticker} skipped — already bought within the add "
+                f"cooldown ({ADD_COOLDOWN_DAYS} trading day(s) between adds). Prevents "
+                f"intraday pyramiding and stop-out re-entry churn."
+            )
 
     # --- BUY guard: max position size ---
     if action == "BUY":
@@ -1103,13 +1182,21 @@ def run_watchlist():
     except Exception as e:
         logger.error("Dynamic screener failed: %s — falling back to static WATCHLIST.", e)
         watchlist = list(WATCHLIST)
-    logger.info("=== Watchlist Scan Started — Tickers: %s ===", ", ".join(watchlist))
 
     # Exits are handled broker-side: every BUY ships with an OCO stop-loss/take-profit
     # bracket, so held positions are protected 24/7 without a software exit pass here.
     # First sync any bracket legs that filled while we were offline into the journal.
     logger.info("Reconciling broker-side exit fills into the journal ...")
     reconcile_broker_exits()
+
+    # Drop tickers already bought within the add cooldown BEFORE any analyst LLM
+    # runs — execute_trade would reject the BUY anyway, so analyzing them is pure cost.
+    watchlist = _filter_recent_buys(watchlist)
+    if not watchlist:
+        logger.info("=== Watchlist Scan: all candidates in add cooldown — nothing to analyze. ===")
+        return
+
+    logger.info("=== Watchlist Scan Started — Tickers: %s ===", ", ".join(watchlist))
 
     for i, ticker in enumerate(watchlist):
         if i > 0:
