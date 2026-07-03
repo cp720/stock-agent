@@ -27,6 +27,7 @@ from technical_analyst import technical_analyst_agent
 from market_news_analyst import market_news_analyst_agent
 from instructions.pm_instructions import PM_INSTRUCTIONS
 from watchlist import WATCHLIST
+from screener import _get_sector_industry
 from logger import get_logger
 
 logger = get_logger(__name__)
@@ -51,6 +52,17 @@ alpaca_data_client = StockHistoricalDataClient(ALPACA_API_KEY, ALPACA_SECRET_KEY
 # --- Trade Execution Safeguards ---
 MAX_POSITION_PCT = 0.15       # No single position > 15% of total equity
 MAX_DAILY_TRADES = 10         # Max 10 executed trades per calendar day
+
+# --- Sector Concentration ---
+# The screener's theme overlay deliberately concentrates the candidate list in hot
+# sectors, and each BUY is sized independently — six biotech names at 7% each would
+# be 42% of equity in one correlated trade with no single flag firing. These bound
+# that: the WARN threshold raises an advisory SECTOR CONCENTRATION risk flag in
+# Phase 2; the hard cap shrinks (or blocks) BUYs in calculate_position_size and
+# execute_trade so no sector's positions can exceed it. Sector membership comes from
+# the screener's cached yFinance lookup; unknown sectors are exempt (fail open).
+MAX_SECTOR_PCT = 0.30         # Hard cap: BUYs may not push one sector past 30% of equity
+SECTOR_WARN_PCT = 0.25        # Advisory SECTOR CONCENTRATION flag threshold
 
 # --- Same-ticker Add Cooldown ---
 # Signals come from DAILY bars, so a ticker that scores BUY at 10:00 will score BUY
@@ -241,8 +253,8 @@ def get_portfolio_risk_assessment() -> dict:
     This is advisory only — no actions are blocked.
 
     Returns:
-        dict: A dictionary with keys 'exposure_summary', 'positions', 'risk_metrics',
-              and 'risk_flags'.
+        dict: A dictionary with keys 'exposure_summary', 'positions', 'sector_exposure',
+              'risk_metrics', and 'risk_flags'.
     """
     try:
         # --- Account data ---
@@ -298,6 +310,18 @@ def get_portfolio_risk_assessment() -> dict:
             "num_positions": len(positions),
         }
 
+        # --- Sector exposure ---
+        sector_exposure = {}
+        try:
+            for sector, mv in _sector_exposures(positions).items():
+                pct = (mv / equity * 100) if equity > 0 else 0.0
+                sector_exposure[sector] = {
+                    "market_value": round(mv, 2),
+                    "pct": round(pct, 1),
+                }
+        except Exception as exc:
+            logger.warning("Sector exposure computation failed: %s", exc)
+
         # --- Drawdown from peak (trade journal) ---
         drawdown_from_peak = 0.0
         if JOURNAL_ENABLED:
@@ -320,8 +344,14 @@ def get_portfolio_risk_assessment() -> dict:
             if last_equity and last_equity > 0 else 0.0
         )
 
+        largest_sector_pct = max(
+            (v["pct"] for s, v in sector_exposure.items() if s != "Unknown"),
+            default=0.0,
+        )
+
         risk_metrics = {
             "largest_position_pct": round(largest_position_pct, 2),
+            "largest_sector_pct": round(largest_sector_pct, 2),
             "total_unrealized_pnl": round(total_unrealized_pnl, 2),
             "total_unrealized_pnl_pct": round(total_unrealized_pnl_pct, 2),
             "intraday_pnl": round(total_intraday_pnl, 2),
@@ -337,6 +367,13 @@ def get_portfolio_risk_assessment() -> dict:
                 risk_flags.append(
                     f"HIGH CONCENTRATION: {pos['ticker']} is {pos['weight_pct']:.1f}% "
                     f"of equity (near 15% limit)"
+                )
+
+        for sector, exp in sector_exposure.items():
+            if sector != "Unknown" and exp["pct"] >= SECTOR_WARN_PCT * 100:
+                risk_flags.append(
+                    f"SECTOR CONCENTRATION: {sector} is {exp['pct']:.1f}% of equity "
+                    f"(hard cap {MAX_SECTOR_PCT*100:.0f}%)"
                 )
 
         if drawdown_from_peak <= -5.0:
@@ -369,6 +406,7 @@ def get_portfolio_risk_assessment() -> dict:
         return {
             "exposure_summary": exposure_summary,
             "positions": position_details,
+            "sector_exposure": sector_exposure,
             "risk_metrics": risk_metrics,
             "risk_flags": risk_flags,
         }
@@ -378,9 +416,47 @@ def get_portfolio_risk_assessment() -> dict:
         return {
             "exposure_summary": {},
             "positions": [],
+            "sector_exposure": {},
             "risk_metrics": {},
             "risk_flags": [f"RISK ASSESSMENT UNAVAILABLE: {str(e)}"],
         }
+
+
+# --- Sector Concentration helpers ---
+
+def _sector_of(ticker: str) -> Optional[str]:
+    """The ticker's sector via the screener's disk-cached yFinance lookup.
+
+    Returns None when the sector can't be resolved (ETF, lookup failure) — callers
+    treat that as "cap/flag not applicable" rather than blocking the trade.
+    """
+    try:
+        return _get_sector_industry([ticker]).get(ticker, (None, None))[0]
+    except Exception as exc:
+        logger.warning("Sector lookup failed for %s: %s", ticker, exc)
+        return None
+
+
+def _sector_exposures(positions) -> dict[str, float]:
+    """Total |market value| held per sector for the given Alpaca positions.
+
+    Positions whose sector can't be resolved are grouped under 'Unknown' — shown
+    for visibility but exempt from the concentration flag and hard cap.
+    """
+    symbols = [p.symbol for p in positions]
+    if not symbols:
+        return {}
+    try:
+        info = _get_sector_industry(symbols)
+    except Exception as exc:
+        logger.warning("Sector exposure lookup failed: %s — sectors unknown.", exc)
+        info = {}
+    exposures: dict[str, float] = {}
+    for p in positions:
+        sector = (info.get(p.symbol) or (None, None))[0] or "Unknown"
+        mv = abs(float(p.market_value)) if p.market_value else 0.0
+        exposures[sector] = exposures.get(sector, 0.0) + mv
+    return exposures
 
 
 # --- Same-ticker Add Cooldown helpers ---
@@ -447,6 +523,8 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
       - SELL orders require an existing position (no short selling)
       - No second BUY of the same ticker within the add cooldown (1 ET trading day)
       - No single position may exceed 15% of total equity
+      - No sector may exceed 30% of total equity (BUY quantity is reduced to fit
+        the remaining sector room, or skipped when there is none)
       - Maximum 10 trades per day
 
     Call this tool ONLY for BUY or SELL actions. Do NOT call for HOLD.
@@ -537,6 +615,45 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
                 )
         except APIError as e:
             logger.warning("Failed to check position size for %s: %s — proceeding.", ticker, e.message)
+
+    # --- BUY guard: sector concentration cap (backstop — sizing already caps) ---
+    # calculate_position_size applies the same cap, but this also covers run_single()
+    # and any path where the agent picks a quantity itself. Mirrors the SELL-qty
+    # behavior: reduce to what fits rather than rejecting outright.
+    if action == "BUY":
+        try:
+            sector = _sector_of(ticker)
+            if sector:
+                account = alpaca_trading_client.get_account()
+                equity = float(account.equity)
+                sector_value = _sector_exposures(
+                    alpaca_trading_client.get_all_positions()
+                ).get(sector, 0.0)
+                sector_room = equity * MAX_SECTOR_PCT - sector_value
+                ref_price = _latest_price(ticker)
+                if ref_price and ref_price > 0:
+                    max_shares = int(sector_room / ref_price) if sector_room > 0 else 0
+                    if max_shares <= 0:
+                        return (
+                            f"execution_status: skipped | "
+                            f"execution_note: BUY for {ticker} skipped — {sector} positions "
+                            f"already total ${sector_value:,.0f}, at/above the "
+                            f"{MAX_SECTOR_PCT*100:.0f}% sector cap "
+                            f"(${equity * MAX_SECTOR_PCT:,.0f} of ${equity:,.0f} equity). "
+                            f"Correlated names in one sector stop out together."
+                        )
+                    if quantity > max_shares:
+                        logger.info(
+                            "Sector cap: reducing %s BUY from %d to %d shares — %s at "
+                            "$%.0f of the %.0f%% cap.",
+                            ticker, quantity, max_shares, sector, sector_value,
+                            MAX_SECTOR_PCT * 100,
+                        )
+                        quantity = max_shares
+        except APIError as e:
+            logger.warning("Sector cap check failed for %s: %s — proceeding.", ticker, e.message)
+        except Exception as e:
+            logger.warning("Sector cap check failed for %s: %s — proceeding.", ticker, e)
 
     # --- Submit order ---
     try:
@@ -914,8 +1031,11 @@ def calculate_position_size(ticker: str, conviction: float, price: float) -> dic
     ATR sizing reference — sizing here is the conservative (risk-capping) bound.
 
     The result is capped at MAX_POSITION_PCT (15%) of equity — accounting for any existing
-    position in the ticker — and at available buying power. Call this in Phase 3 for BUY
-    actions only, after computing the conviction score. If 'shares' is 0, treat as HOLD.
+    position in the ticker — at available buying power, and at the MAX_SECTOR_PCT (30%)
+    sector-concentration cap (the BUY may not push the combined value of all positions in
+    the ticker's sector past 30% of equity; correlated names in one hot theme stop out
+    together, so their risk adds up). Call this in Phase 3 for BUY actions only, after
+    computing the conviction score. If 'shares' is 0, treat as HOLD.
 
     Args:
         ticker (str): Stock symbol.
@@ -969,13 +1089,38 @@ def calculate_position_size(ticker: str, conviction: float, price: float) -> dic
     # Cap 2: available buying power.
     shares_by_bp = buying_power / price
 
+    # Cap 3: sector concentration — this BUY may not push the combined value of the
+    # ticker's sector past MAX_SECTOR_PCT of equity. Unknown sector or a failed
+    # positions fetch → cap not applied (fail open, consistent with other guards).
+    sector = _sector_of(ticker)
+    sector_value = 0.0
+    shares_by_sector = None
+    if sector:
+        try:
+            positions = alpaca_trading_client.get_all_positions()
+            sector_value = _sector_exposures(positions).get(sector, 0.0)
+            sector_room = max(0.0, equity * MAX_SECTOR_PCT - sector_value)
+            shares_by_sector = sector_room / price
+        except Exception as e:
+            logger.warning("Sector cap check failed for %s: %s — cap not applied.", ticker, e)
+            shares_by_sector = None
+
     candidates = [
         (shares_by_risk, "risk_budget"),
         (shares_by_position, "max_position_15pct"),
         (shares_by_bp, "buying_power"),
     ]
+    if shares_by_sector is not None:
+        candidates.append((shares_by_sector, f"sector_cap_{MAX_SECTOR_PCT*100:.0f}pct"))
     raw_shares, capped_by = min(candidates, key=lambda x: x[0])
     shares = int(raw_shares)  # floor to whole shares
+
+    sector_note = ""
+    if sector:
+        sector_note = (
+            f" Sector {sector}: ${sector_value:,.0f} held "
+            f"({sector_value / equity * 100:.1f}% of equity, cap {MAX_SECTOR_PCT*100:.0f}%)."
+        )
 
     return {
         "ticker": ticker,
@@ -988,10 +1133,11 @@ def calculate_position_size(ticker: str, conviction: float, price: float) -> dic
         "risk_budget": round(risk_budget, 2),
         "risk_per_share": round(risk_per_share, 2),
         "capped_by": capped_by,
+        "sector": sector,
         "note": (
             f"Risk {risk_pct * 100:.2f}% of ${equity:,.0f} equity = ${risk_budget:,.0f} budget; "
             f"stop {stop_pct * 100:.1f}% ({stop_basis}) = ${risk_per_share:.2f}/share risk; "
-            f"-> {shares} shares (bound by {capped_by})."
+            f"-> {shares} shares (bound by {capped_by})." + sector_note
         ),
     }
 

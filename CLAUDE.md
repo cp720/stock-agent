@@ -75,11 +75,19 @@ Each run, `screener.py` replaces the static watchlist with a market-driven candi
 |---|---|---|
 | Stage 1 | Alpaca `ScreenerClient` | Most actives (top 25 by volume) + top movers: gainers (15) + losers (15) |
 | Stage 1 | yFinance `yf.screen()` | `"day_gainers"` (top 25) + `"most_actives"` (top 25) |
-| Stage 2 | Alpaca daily bars | Filter by price ≥ $5 and RVOL ≥ 1.5× — sort by RVOL descending, cap at 15 |
+| Stage 2 | Alpaca daily bars | Filter by price ≥ $5, RVOL ≥ 1.5×, and 20-day relative strength ≥ SPY — rank by RVOL percentile + sector/theme boosts, cap at 15 |
 
 **RVOL (Relative Volume)** = today's bar volume ÷ 30-day average volume. High RVOL signals unusual activity (earnings, news, institutional flow) — the key signal to prioritize for deeper analysis.
 
 **Intraday RVOL adjustment:** during regular hours, "today's" daily bar is partial, so the naive ratio understates activity (a 10:30 run sees only ~25% of a normal day's volume). While the session is open, RVOL = `max(today ÷ (avg × expected_session_fraction), prior-day RVOL)`, where the expected fraction comes from a U-shaped intraday volume curve (`_INTRADAY_CUM_VOL_PROFILE`). This catches both "unusually active right now" and "was unusually active yesterday." Outside market hours the plain complete-bar ratio applies.
+
+**SPY relative-strength filter:** momentum is cross-sectional — a high-RVOL name that is *underperforming* the market is usually an event (sell-off, earnings miss), not a theme. Stage 2 fetches SPY in the same batch bar request and requires each candidate's trailing 20-bar (~1 month) return to be ≥ SPY's (`RS_LOOKBACK_BARS`, `MIN_RELATIVE_STRENGTH`). Recent listings with fewer bars are compared over the history they have. The filter degrades gracefully: if SPY bars are unavailable, or applying it would drop every RVOL survivor, it is skipped for that run (logged) — it never empties the list on its own, so it can't trigger the static-watchlist fallback.
+
+**Sector/theme overlay (ranking only — never drops a name):** each survivor's rank score is its RVOL percentile (0–1) plus two stackable boosts:
+- `SECTOR_LEADER_BOOST` (+0.15) — the name's sector SPDR ETF is beating SPY over the 20-bar RS window ("strong stock in a strong group"). The 11 sector ETFs ride along in the same batch bar request.
+- `THEME_CLUSTER_BOOST` (+0.15) — ≥ `THEME_CLUSTER_MIN` (2) survivors share the name's industry. Several names from one industry spiking together *is* the theme signal a per-ticker screen can't see.
+
+Sector/industry membership comes from yFinance `.get_info()` and is cached permanently in `data/sector_cache.json` (one lookup per ticker, ever; failed lookups are not cached so an outage can't poison the cache). If sector data or SPY bars are unavailable, ranking degrades to pure RVOL-descending order.
 
 **Scalability path (future):**
 - News heat layer — yfinance `.get_news()` count in last 24h as a tiebreaker
@@ -101,6 +109,7 @@ After the PM agent decides BUY/SELL/HOLD, it executes trades via `execute_trade(
 
 - **Market hours check** — orders only submitted when market is open
 - **No short selling** — SELL orders skipped if position not held
+- **Sector concentration cap** — no sector's combined positions may exceed 30% of equity (`MAX_SECTOR_PCT`). The screener's theme overlay deliberately concentrates candidates in hot sectors and each BUY is sized independently, so without this cap six biotech names at 7% each (42% of equity in one correlated trade) would raise no flag. Enforced twice: `calculate_position_size` adds sector room as a sizing cap (Cap 3), and `execute_trade` reduces the BUY quantity to fit the remaining room (or skips when there is none) as a backstop. Sector membership comes from the screener's cached yFinance lookup (`data/sector_cache.json`); unknown sectors are exempt (fail open). Existing over-cap positions are never force-sold — the cap only stops new accumulation.
 - **Same-ticker add cooldown** — no second BUY of a ticker within `ADD_COOLDOWN_DAYS` (1 ET trading day, counted from ET midnight). Signals come from daily bars, so intraday re-runs would otherwise re-buy the same names on the same information (including re-entering a position that just stopped out). Enforced twice: `run_watchlist()` drops these tickers via `_filter_recent_buys()` **before any analyst LLM runs** (saves the full analysis cost), and `execute_trade()` blocks the order as a backstop (also covers `run_single()`). Checked against Alpaca's filled BUY orders, not the journal. Accepted trade-off: a position bought this morning gets no afternoon SELL/CRITICAL_RISK re-evaluation — its broker-side bracket still protects it.
 - **Max position size** — no single position > 15% of total equity (`MAX_POSITION_PCT`)
 - **Daily trade limit** — max 10 trades per day (`MAX_DAILY_TRADES`)
@@ -139,7 +148,7 @@ risk_per_share = bounded_ATR_stop_pct × price        (entry-side ATR stop refer
 shares         = risk_budget / risk_per_share
 ```
 
-The share count is then capped at `MAX_POSITION_PCT` (15% of equity, accounting for any existing position) and available buying power; the tool reports which bound was binding. Because sizing uses a **bounded ATR distance**, volatile names get smaller positions and quiet names larger ones for identical dollar risk. Example at ~$80k equity: KO (low vol) ~116 shares at conviction 65; TSLA (high vol) ~18 shares at conviction 80 — same ~$500–800 risked. Falls back to the fixed 8% stop distance when ATR is unavailable.
+The share count is then capped at `MAX_POSITION_PCT` (15% of equity, accounting for any existing position), available buying power, and the 30% sector-concentration cap (`MAX_SECTOR_PCT` — remaining room in the ticker's sector); the tool reports which bound was binding. Because sizing uses a **bounded ATR distance**, volatile names get smaller positions and quiet names larger ones for identical dollar risk. Example at ~$80k equity: KO (low vol) ~116 shares at conviction 65; TSLA (high vol) ~18 shares at conviction 80 — same ~$500–800 risked. Falls back to the fixed 8% stop distance when ATR is unavailable.
 
 > **Note:** sizing uses an ATR-based stop reference (5–15%), but the broker-side bracket attached at execution uses a **fixed 5% stop** (`STOP_LOSS_BRACKET_PCT`). When the ATR reference is wider than 5%, the realized stop is tighter, so actual dollar risk is **≤** the budgeted amount — sizing is the conservative bound.
 
@@ -171,13 +180,15 @@ python pm_agent.py reconcile
 
 ## Portfolio Risk Assessment
 
-The PM agent calls `get_portfolio_risk_assessment()` in Phase 2 to get a comprehensive portfolio snapshot before making trade decisions. Returns four sections:
+The PM agent calls `get_portfolio_risk_assessment()` in Phase 2 to get a comprehensive portfolio snapshot before making trade decisions. Returns five sections:
 
 - **Exposure Summary** — total equity, cash, invested amount, cash/invested percentages, number of positions
 - **Per-Position Detail** — for each holding: market value, cost basis, unrealized P&L ($ and %), portfolio weight %, intraday P&L
-- **Risk Metrics** — largest position concentration, total unrealized P&L, intraday P&L, drawdown from peak equity, day-over-day change
+- **Sector Exposure** — market value and % of equity per sector (unresolvable sectors grouped under `Unknown`)
+- **Risk Metrics** — largest position concentration, largest sector concentration, total unrealized P&L, intraday P&L, drawdown from peak equity, day-over-day change
 - **Advisory Risk Flags** — human-readable warnings when thresholds are breached:
   - `HIGH CONCENTRATION` — single position ≥ 12% of equity
+  - `SECTOR CONCENTRATION` — single sector ≥ 25% of equity (`SECTOR_WARN_PCT`; the 30% hard cap is enforced at sizing/execution)
   - `PORTFOLIO DRAWDOWN` — equity ≥ 5% below peak
   - `LOW CASH` — cash < 20% of equity
   - `HEAVY EXPOSURE` — invested > 80% of equity

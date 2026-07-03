@@ -16,10 +16,27 @@ import pm_agent
 from pm_agent import (
     get_portfolio_risk_assessment,
     execute_trade,
+    calculate_position_size,
     MAX_POSITION_PCT,
     MAX_DAILY_TRADES,
+    MAX_SECTOR_PCT,
+    SECTOR_WARN_PCT,
 )
 from tests.conftest import make_mock_account, make_mock_position
+
+
+@pytest.fixture(autouse=True)
+def _offline_sector_lookup():
+    """Sector lookups must never hit yFinance during tests.
+
+    Default: every ticker resolves to no sector (cap/flag not applicable).
+    Sector-specific tests override by re-patching pm_agent._get_sector_industry.
+    """
+    with patch("pm_agent._get_sector_industry", return_value={}):
+        yield
+
+
+_BIOTECH = ("Healthcare", "Biotechnology")
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +108,56 @@ class TestHighConcentrationFlag:
         flags = _flags(result)
         assert any("NVDA" in f and "HIGH CONCENTRATION" in f for f in flags)
         assert not any("MSFT" in f and "HIGH CONCENTRATION" in f for f in flags)
+
+
+# ===========================================================================
+# Risk flag — SECTOR CONCENTRATION (sector ≥ 25% of equity; hard cap 30%)
+# ===========================================================================
+
+class TestSectorConcentrationFlag:
+
+    def test_sector_at_25pct_triggers_flag(self):
+        pos_a = make_mock_position("CRSP", market_value=13_000.0)
+        pos_b = make_mock_position("MRNA", market_value=12_000.0)  # Healthcare = 25%
+        with patch("pm_agent._get_sector_industry",
+                   return_value={"CRSP": _BIOTECH, "MRNA": _BIOTECH}):
+            result = _risk_result(equity=100_000.0, positions=[pos_a, pos_b])
+        assert _has_flag(result, "SECTOR CONCENTRATION")
+        assert _has_flag(result, "Healthcare")
+        assert result["risk_metrics"]["largest_sector_pct"] == 25.0
+
+    def test_sector_below_25pct_no_flag(self):
+        pos_a = make_mock_position("CRSP", market_value=13_000.0)
+        pos_b = make_mock_position("MRNA", market_value=11_800.0)  # 24.8%
+        with patch("pm_agent._get_sector_industry",
+                   return_value={"CRSP": _BIOTECH, "MRNA": _BIOTECH}):
+            result = _risk_result(equity=100_000.0, positions=[pos_a, pos_b])
+        assert not _has_flag(result, "SECTOR CONCENTRATION")
+
+    def test_same_total_split_across_sectors_no_flag(self):
+        """25% total across two sectors → neither sector concentrated."""
+        pos_a = make_mock_position("CRSP", market_value=13_000.0)
+        pos_b = make_mock_position("XOM", market_value=12_000.0)
+        with patch("pm_agent._get_sector_industry",
+                   return_value={"CRSP": _BIOTECH, "XOM": ("Energy", "Oil & Gas")}):
+            result = _risk_result(equity=100_000.0, positions=[pos_a, pos_b])
+        assert not _has_flag(result, "SECTOR CONCENTRATION")
+
+    def test_unknown_sector_never_flagged(self):
+        """Unresolvable sectors (default fixture) are exempt — fail open."""
+        pos = make_mock_position("MYSTERY", market_value=50_000.0)  # 50% of equity
+        result = _risk_result(equity=100_000.0, positions=[pos])
+        assert not _has_flag(result, "SECTOR CONCENTRATION")
+        assert "Unknown" in result["sector_exposure"]
+        assert result["risk_metrics"]["largest_sector_pct"] == 0.0
+
+    def test_sector_exposure_section_in_result(self):
+        pos = make_mock_position("CRSP", market_value=10_000.0)
+        with patch("pm_agent._get_sector_industry", return_value={"CRSP": _BIOTECH}):
+            result = _risk_result(equity=100_000.0, positions=[pos])
+        assert result["sector_exposure"]["Healthcare"] == {
+            "market_value": 10_000.0, "pct": 10.0,
+        }
 
 
 # ===========================================================================
@@ -339,6 +406,164 @@ class TestExecuteTradeSafeguards:
         assert "skipped" in result
         assert "cooldown" in result.lower()
         mock_client.submit_order.assert_not_called()
+
+
+# ===========================================================================
+# Sector concentration cap — calculate_position_size (Cap 3)
+# ===========================================================================
+
+class TestSectorCapSizing:
+    """
+    Fixed test frame: equity $100k, buying power $200k, price $100, conviction 100
+    (risk 1.5% = $1,500), ATR unavailable → 8% fallback stop → $8/share risk →
+    187 shares by risk budget; 15% position cap → 150 shares. The sector cap only
+    binds when it allows fewer than 150.
+    """
+
+    def _size(self, sector_map, held_positions, ticker="CRSP"):
+        from alpaca.common.exceptions import APIError
+
+        account = make_mock_account(equity=100_000.0, cash=100_000.0)
+        account.buying_power = "200000"
+
+        mock_client = MagicMock()
+        mock_client.get_account.return_value = account
+        mock_client.get_open_position.side_effect = APIError(
+            '{"code": 40410000, "message": "position does not exist"}'
+        )
+        mock_client.get_all_positions.return_value = held_positions
+
+        with (
+            patch.object(pm_agent, "alpaca_trading_client", mock_client),
+            patch("pm_agent._get_atr", return_value=None),
+            patch("pm_agent._get_sector_industry", return_value=sector_map),
+        ):
+            return calculate_position_size.entrypoint(ticker, conviction=100.0, price=100.0)
+
+    def test_sector_room_binds_the_size(self):
+        """Healthcare already at $28k of the $30k cap → only $2k room → 20 shares."""
+        held = [make_mock_position("MRNA", market_value=28_000.0)]
+        result = self._size({"CRSP": _BIOTECH, "MRNA": _BIOTECH}, held)
+        assert result["shares"] == 20
+        assert result["capped_by"] == f"sector_cap_{MAX_SECTOR_PCT*100:.0f}pct"
+        assert result["sector"] == "Healthcare"
+
+    def test_sector_at_cap_gives_zero_shares(self):
+        held = [make_mock_position("MRNA", market_value=30_000.0)]
+        result = self._size({"CRSP": _BIOTECH, "MRNA": _BIOTECH}, held)
+        assert result["shares"] == 0
+        assert result["capped_by"] == f"sector_cap_{MAX_SECTOR_PCT*100:.0f}pct"
+
+    def test_sector_with_room_does_not_bind(self):
+        """$10k held in Healthcare → $20k room = 200 shares > the 150-share position cap."""
+        held = [make_mock_position("MRNA", market_value=10_000.0)]
+        result = self._size({"CRSP": _BIOTECH, "MRNA": _BIOTECH}, held)
+        assert result["shares"] == 150
+        assert result["capped_by"] == "max_position_15pct"
+
+    def test_other_sectors_do_not_consume_room(self):
+        """$28k held but in Energy — Healthcare room is the full $30k."""
+        held = [make_mock_position("XOM", market_value=28_000.0)]
+        result = self._size(
+            {"CRSP": _BIOTECH, "XOM": ("Energy", "Oil & Gas")}, held
+        )
+        assert result["shares"] == 150
+        assert result["capped_by"] == "max_position_15pct"
+
+    def test_unknown_sector_cap_not_applied(self):
+        """Sector unresolvable → fail open: sized by the other caps only."""
+        held = [make_mock_position("MRNA", market_value=30_000.0)]
+        result = self._size({}, held)  # ticker resolves to no sector
+        assert result["shares"] == 150
+        assert result["capped_by"] == "max_position_15pct"
+        assert result["sector"] is None
+
+
+# ===========================================================================
+# Sector concentration cap — execute_trade backstop
+# ===========================================================================
+
+class TestExecuteTradeSectorCap:
+
+    def _mock_client(self, held_positions, equity=100_000.0):
+        from alpaca.common.exceptions import APIError
+
+        account = make_mock_account(equity=equity, cash=50_000.0)
+        mock_client = MagicMock()
+        clock = MagicMock(); clock.is_open = True
+        mock_client.get_clock.return_value = clock
+        mock_client.get_orders.return_value = []       # daily limit + cooldown checks
+        mock_client.get_account.return_value = account
+        mock_client.get_open_position.side_effect = APIError(
+            '{"code": 40410000, "message": "position does not exist"}'
+        )
+        mock_client.get_all_positions.return_value = held_positions
+        return mock_client
+
+    def test_buy_skipped_when_sector_full(self):
+        held = [make_mock_position("MRNA", market_value=30_000.0)]  # at the 30% cap
+        mock_client = self._mock_client(held)
+        with (
+            patch.object(pm_agent, "alpaca_trading_client", mock_client),
+            patch("pm_agent._get_sector_industry",
+                  return_value={"CRSP": _BIOTECH, "MRNA": _BIOTECH}),
+            patch("pm_agent._latest_price", return_value=100.0),
+        ):
+            result = execute_trade.entrypoint("CRSP", "BUY", 50)
+        assert "skipped" in result
+        assert "sector cap" in result.lower()
+        mock_client.submit_order.assert_not_called()
+
+    def test_buy_quantity_reduced_to_sector_room(self):
+        """$28k held in Healthcare → $2k room at $100 → BUY of 50 reduced to 20."""
+        held = [make_mock_position("MRNA", market_value=28_000.0)]
+        mock_client = self._mock_client(held)
+        order = MagicMock()
+        mock_client.submit_order.return_value = order
+        with (
+            patch.object(pm_agent, "alpaca_trading_client", mock_client),
+            patch("pm_agent._get_sector_industry",
+                  return_value={"CRSP": _BIOTECH, "MRNA": _BIOTECH}),
+            patch("pm_agent._latest_price", return_value=100.0),
+            patch("pm_agent._wait_for_fill", side_effect=lambda o: o),
+        ):
+            result = execute_trade.entrypoint("CRSP", "BUY", 50)
+        assert "executed" in result
+        submitted = mock_client.submit_order.call_args[0][0]
+        assert int(submitted.qty) == 20
+
+    def test_buy_within_room_not_reduced(self):
+        held = [make_mock_position("MRNA", market_value=10_000.0)]  # $20k room
+        mock_client = self._mock_client(held)
+        order = MagicMock()
+        mock_client.submit_order.return_value = order
+        with (
+            patch.object(pm_agent, "alpaca_trading_client", mock_client),
+            patch("pm_agent._get_sector_industry",
+                  return_value={"CRSP": _BIOTECH, "MRNA": _BIOTECH}),
+            patch("pm_agent._latest_price", return_value=100.0),
+            patch("pm_agent._wait_for_fill", side_effect=lambda o: o),
+        ):
+            result = execute_trade.entrypoint("CRSP", "BUY", 50)
+        assert "executed" in result
+        submitted = mock_client.submit_order.call_args[0][0]
+        assert int(submitted.qty) == 50
+
+    def test_unknown_sector_proceeds_unchanged(self):
+        """Default fixture: no sector resolvable → guard is a no-op (fail open)."""
+        held = [make_mock_position("MRNA", market_value=30_000.0)]
+        mock_client = self._mock_client(held)
+        order = MagicMock()
+        mock_client.submit_order.return_value = order
+        with (
+            patch.object(pm_agent, "alpaca_trading_client", mock_client),
+            patch("pm_agent._latest_price", return_value=100.0),
+            patch("pm_agent._wait_for_fill", side_effect=lambda o: o),
+        ):
+            result = execute_trade.entrypoint("CRSP", "BUY", 50)
+        assert "executed" in result
+        submitted = mock_client.submit_order.call_args[0][0]
+        assert int(submitted.qty) == 50
 
 
 # ===========================================================================

@@ -11,11 +11,31 @@ Stage 1 — Generate (~40-70 raw symbols):
                            → "most_actives" (top 25)
 
 Stage 2 — Filter & rank:
-    Fetch 35 days of daily OHLCV from Alpaca (one batch request)
-    Compute: price (last bar close), avg_vol (30-day mean), RVOL = today / avg
-    Keep:    price >= $5, RVOL >= 1.5x
-    Sort:    descending RVOL
+    Fetch 70 days of daily OHLCV from Alpaca for candidates + SPY + the 11 SPDR
+    sector ETFs (one batch request)
+    Compute: price (last bar close), avg_vol (30-day mean), RVOL = today / avg,
+             rel_strength = trailing 20-bar return minus SPY's over the same window
+    Keep:    price >= $5, RVOL >= 1.5x, rel_strength >= 0 (outperforming SPY)
+    Rank:    RVOL percentile + sector/theme boosts (see below)
     Cap:     MAX_CANDIDATES (15)
+
+    Relative strength: momentum is cross-sectional — a high-RVOL name that is
+    UNDERPERFORMING the market is usually an event (sell-off, earnings miss), not a
+    theme. Requiring the trailing ~1-month return to beat SPY's keeps only names the
+    market is rewarding. The filter degrades gracefully: if SPY bars are unavailable,
+    or it would drop every RVOL survivor, it is skipped for that run (logged) — it
+    never empties the list on its own.
+
+Sector/theme overlay (ranking only — never drops anyone):
+    Each survivor's rank score is its RVOL percentile (0–1) plus:
+      +SECTOR_LEADER_BOOST  if its sector's SPDR ETF is beating SPY over the RS
+                            window (strong stock in a strong group)
+      +THEME_CLUSTER_BOOST  if >= THEME_CLUSTER_MIN survivors share its industry
+                            (several names from one industry spiking together IS
+                            the theme — a per-ticker screen can't see it)
+    Sector/industry membership comes from yFinance and is cached permanently in
+    data/sector_cache.json (one lookup per ticker, ever). If sector data or SPY
+    bars are unavailable the overlay degrades to pure RVOL-descending order.
 
     RVOL intraday handling: during regular hours "today's" daily bar is partial, so a
     naive today/avg ratio understates RVOL (~25% of a day's volume by 10:30 would look
@@ -31,7 +51,10 @@ Fallback: returns WATCHLIST from watchlist.py if all sources fail or filter yiel
 
 from __future__ import annotations
 
+import json
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import yfinance as yf
@@ -55,8 +78,38 @@ logger = get_logger(__name__)
 # ---------------------------------------------------------------------------
 MIN_PRICE = 5.0          # Minimum last-bar close price ($)
 MIN_RVOL = 1.5           # Today's volume must be >= 1.5x 30-day average
+RS_LOOKBACK_BARS = 20    # Trading bars (~1 month) for the relative-strength window
+MIN_RELATIVE_STRENGTH = 0.0  # 20-bar return minus SPY's must be >= this (outperformers only)
 MAX_CANDIDATES = 15      # Maximum tickers returned to the PM agent
-_BAR_LOOKBACK_DAYS = 35  # Fetch 35 calendar days to ensure >= 30 trading-day bars
+_BENCHMARK = "SPY"       # Relative-strength benchmark
+_AVG_VOL_BARS = 30       # Prior bars averaged for RVOL (fixed — independent of fetch window)
+_BAR_LOOKBACK_DAYS = 70  # Calendar days fetched — covers RS lookback + 30 avg-vol bars
+
+# --- Sector/theme overlay ---------------------------------------------------
+# Boosts are added to a candidate's RVOL percentile (0–1 scale); 0.15 moves a
+# name up ~2 spots in a full 15-name list. Both can stack (max +0.30).
+SECTOR_LEADER_BOOST = 0.15   # Candidate's sector ETF is beating SPY over the RS window
+THEME_CLUSTER_BOOST = 0.15   # Candidate shares an industry with >= THEME_CLUSTER_MIN survivors
+THEME_CLUSTER_MIN = 2        # Survivors in the same industry that constitute a "theme"
+
+# yFinance sector name → SPDR sector ETF (fetched in the same batch bar request).
+_SECTOR_TO_ETF = {
+    "Technology": "XLK",
+    "Financial Services": "XLF",
+    "Energy": "XLE",
+    "Healthcare": "XLV",
+    "Industrials": "XLI",
+    "Consumer Cyclical": "XLY",
+    "Consumer Defensive": "XLP",
+    "Utilities": "XLU",
+    "Basic Materials": "XLB",
+    "Real Estate": "XLRE",
+    "Communication Services": "XLC",
+}
+
+# Sector/industry membership is static — cache lookups so each ticker costs one
+# yFinance call ever, not one per run.
+_SECTOR_CACHE_PATH = Path(__file__).resolve().parent / "data" / "sector_cache.json"
 
 # Cumulative fraction of a typical US-equity session's volume traded by N minutes
 # after the 9:30 ET open. U-shaped: heavy open, quiet midday, heavy close.
@@ -144,18 +197,151 @@ def _get_yfinance_candidates() -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 — filter and rank by RVOL using Alpaca bar data
+# Stage 2 — filter and rank by RVOL + relative strength using Alpaca bar data
 # ---------------------------------------------------------------------------
+
+def _trailing_return(closes, lookback: int) -> float | None:
+    """Simple return over the last `lookback` bars; None if history is too short."""
+    if lookback < 1 or len(closes) <= lookback:
+        return None
+    base = float(closes.iloc[-1 - lookback])
+    if base <= 0:
+        return None
+    return float(closes.iloc[-1]) / base - 1.0
+
+
+def _get_sector_industry(symbols: list[str]) -> dict[str, tuple[str | None, str | None]]:
+    """Map each symbol to its (sector, industry) via yFinance, with a disk cache.
+
+    Successful lookups are cached to _SECTOR_CACHE_PATH permanently (sector
+    membership doesn't change). Failed lookups and sector-less instruments
+    (ETFs) are NOT cached, so a transient yFinance outage can't poison the
+    cache — they just resolve to (None, None) for this run.
+    """
+    cache: dict = {}
+    try:
+        if _SECTOR_CACHE_PATH.exists():
+            cache = json.loads(_SECTOR_CACHE_PATH.read_text())
+    except Exception as exc:
+        logger.warning("Sector cache unreadable (%s) — starting fresh.", exc)
+        cache = {}
+
+    out: dict[str, tuple[str | None, str | None]] = {}
+    added = False
+    for sym in symbols:
+        entry = cache.get(sym)
+        if entry is None:
+            sector = industry = None
+            try:
+                info = yf.Ticker(sym).get_info()
+                sector = info.get("sector")
+                industry = info.get("industry")
+            except Exception as exc:
+                logger.warning("Sector lookup failed for %s: %s", sym, exc)
+            if sector or industry:
+                cache[sym] = {"sector": sector, "industry": industry}
+                added = True
+            out[sym] = (sector, industry)
+        else:
+            out[sym] = (entry.get("sector"), entry.get("industry"))
+
+    if added:
+        try:
+            _SECTOR_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _SECTOR_CACHE_PATH.write_text(json.dumps(cache, indent=2, sort_keys=True))
+        except Exception as exc:
+            logger.warning("Could not write sector cache: %s", exc)
+
+    return out
+
+
+def _sector_etf_strength(bars_df, spy_closes) -> dict[str, float]:
+    """Relative strength of each sector ETF vs SPY over RS_LOOKBACK_BARS.
+
+    Returns {yfinance sector name: etf_return − spy_return}. Sectors whose ETF
+    bars are missing are omitted; empty dict if SPY is unavailable.
+    """
+    if spy_closes is None:
+        return {}
+    spy_ret = _trailing_return(spy_closes, RS_LOOKBACK_BARS)
+    if spy_ret is None:
+        return {}
+
+    strength: dict[str, float] = {}
+    for sector, etf in _SECTOR_TO_ETF.items():
+        try:
+            etf_closes = bars_df.xs(etf, level="symbol")["close"]
+        except KeyError:
+            continue
+        etf_ret = _trailing_return(etf_closes, RS_LOOKBACK_BARS)
+        if etf_ret is not None:
+            strength[sector] = etf_ret - spy_ret
+    return strength
+
+
+def _apply_theme_overlay(
+    scored: list[tuple[str, float, float | None]], bars_df, spy_closes
+) -> list[str]:
+    """Order survivors by RVOL percentile plus sector/theme boosts.
+
+    Two additive boosts on top of each name's RVOL percentile (0–1):
+      - SECTOR_LEADER_BOOST if the name's sector ETF is beating SPY over the
+        RS window (strong stock in a strong group)
+      - THEME_CLUSTER_BOOST if >= THEME_CLUSTER_MIN survivors share the name's
+        industry — several names from one industry spiking together is the
+        theme signal a single-ticker screen can't see
+
+    Degrades to pure RVOL-descending order when sector data is unavailable.
+    """
+    if len(scored) <= 1:
+        return [sym for sym, _, _ in scored]
+
+    try:
+        info = _get_sector_industry([sym for sym, _, _ in scored])
+    except Exception as exc:
+        logger.warning("Sector lookup failed (%s) — theme overlay skipped.", exc)
+        info = {}
+    sector_rs = _sector_etf_strength(bars_df, spy_closes)
+
+    industry_counts = Counter(ind for _, ind in info.values() if ind)
+    clustered = {ind for ind, n in industry_counts.items() if n >= THEME_CLUSTER_MIN}
+
+    # RVOL percentile: 0 for the lowest survivor, 1 for the highest
+    by_rvol = sorted(scored, key=lambda x: x[1])
+    pct = {sym: i / (len(by_rvol) - 1) for i, (sym, _, _) in enumerate(by_rvol)}
+
+    ranked: list[tuple[str, float]] = []
+    for sym, rvol, _ in scored:
+        sector, industry = info.get(sym, (None, None))
+        score = pct[sym]
+        notes = []
+        if sector and sector_rs.get(sector, 0.0) > 0.0:
+            score += SECTOR_LEADER_BOOST
+            notes.append(f"{sector} leading SPY {sector_rs[sector]:+.1%}")
+        if industry and industry in clustered:
+            score += THEME_CLUSTER_BOOST
+            notes.append(f"{industry} cluster ×{industry_counts[industry]}")
+        if notes:
+            logger.info("Theme boost: %s — %s", sym, "; ".join(notes))
+        ranked.append((sym, score))
+
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    return [sym for sym, _ in ranked]
+
 
 def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list[str]:
     """
-    Batch-fetch daily bars for all candidates (one Alpaca API call), then:
+    Batch-fetch daily bars for candidates + SPY + sector ETFs (one Alpaca API
+    call), then:
       - Compute price (last bar close) and RVOL (today vs 30-day avg volume)
       - During regular hours, today's bar is partial: RVOL is the max of the
         intraday-adjusted ratio (today ÷ expected session fraction) and the prior
         complete day's RVOL — see module docstring
       - Drop: price < MIN_PRICE or RVOL < MIN_RVOL
-      - Sort by RVOL descending, cap at MAX_CANDIDATES
+      - Drop names underperforming SPY over the trailing RS_LOOKBACK_BARS bars
+        (skipped entirely if SPY data is missing or it would drop every survivor)
+      - Rank by RVOL percentile + sector/theme boosts (_apply_theme_overlay),
+        cap at MAX_CANDIDATES
 
     `now_et` is injectable for tests; defaults to the current Eastern time.
     Returns a list of ticker symbols.
@@ -170,6 +356,11 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=_BAR_LOOKBACK_DAYS)
 
+    fetch_symbols = list(symbols)
+    for extra in (_BENCHMARK, *_SECTOR_TO_ETF.values()):
+        if extra not in fetch_symbols:
+            fetch_symbols.append(extra)
+
     try:
         data_client = StockHistoricalDataClient(
             api_key=ALPACA_API_KEY,
@@ -177,7 +368,7 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
         )
         bars_df = data_client.get_stock_bars(
             StockBarsRequest(
-                symbol_or_symbols=symbols,
+                symbol_or_symbols=fetch_symbols,
                 timeframe=TimeFrame.Day,
                 start=start,
                 end=end,
@@ -188,7 +379,20 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
         logger.error("Alpaca bar fetch failed in screener filter: %s — passing through raw list.", exc)
         return symbols[:MAX_CANDIDATES]
 
-    scored: list[tuple[str, float]] = []
+    spy_closes = None
+    try:
+        spy_bars = bars_df.xs(_BENCHMARK, level="symbol")
+        if len(spy_bars) >= 2:
+            spy_closes = spy_bars["close"]
+    except KeyError:
+        pass
+    if spy_closes is None:
+        logger.warning(
+            "%s bars unavailable — relative-strength filter skipped this run.", _BENCHMARK
+        )
+
+    # (symbol, rvol, rel_strength) — rel_strength is None when not computable
+    scored: list[tuple[str, float, float | None]] = []
 
     for sym in symbols:
         try:
@@ -201,8 +405,8 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
             if price < MIN_PRICE:
                 continue
 
-            # RVOL: today (last bar) vs mean of all prior bars in the window
-            avg_vol = float(sym_bars["volume"].iloc[:-1].mean())
+            # RVOL: today (last bar) vs mean of the prior _AVG_VOL_BARS bars
+            avg_vol = float(sym_bars["volume"].iloc[:-1].tail(_AVG_VOL_BARS).mean())
             today_vol = float(sym_bars["volume"].iloc[-1])
 
             if avg_vol <= 0:
@@ -218,7 +422,11 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
             if session_frac is not None and last_bar_date == now_et.date():
                 adjusted_today = (today_vol / session_frac) / avg_vol
                 prev_rvol = 0.0
-                prev_avg = float(sym_bars["volume"].iloc[:-2].mean()) if len(sym_bars) >= 7 else 0.0
+                prev_avg = (
+                    float(sym_bars["volume"].iloc[:-2].tail(_AVG_VOL_BARS).mean())
+                    if len(sym_bars) >= 7
+                    else 0.0
+                )
                 if prev_avg > 0:
                     prev_rvol = float(sym_bars["volume"].iloc[-2]) / prev_avg
                 rvol = max(adjusted_today, prev_rvol)
@@ -226,17 +434,50 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
             if rvol < MIN_RVOL:
                 continue
 
-            scored.append((sym, rvol))
+            # Relative strength: trailing return vs SPY over the same span.
+            # Recent listings with < RS_LOOKBACK_BARS history are compared over
+            # the bars they have, so fresh IPOs aren't dropped for being new.
+            rel_strength = None
+            if spy_closes is not None:
+                lookback = min(RS_LOOKBACK_BARS, len(sym_bars) - 1)
+                stock_ret = _trailing_return(sym_bars["close"], lookback)
+                spy_ret = _trailing_return(spy_closes, lookback)
+                if stock_ret is not None and spy_ret is not None:
+                    rel_strength = stock_ret - spy_ret
+
+            scored.append((sym, rvol, rel_strength))
 
         except (KeyError, IndexError):
             continue  # Symbol sparse or missing from Alpaca response
 
-    scored.sort(key=lambda x: x[1], reverse=True)
-    final = [sym for sym, _ in scored[:MAX_CANDIDATES]]
+    # Relative-strength filter — keep only names beating SPY. A None rel_strength
+    # (not computable) passes through rather than being penalized. If the filter
+    # would drop every RVOL survivor, skip it: an empty result here would trigger
+    # the static-watchlist fallback upstream, which is worse than ranking by RVOL.
+    if spy_closes is not None and scored:
+        strong = [
+            row for row in scored
+            if row[2] is None or row[2] >= MIN_RELATIVE_STRENGTH
+        ]
+        if strong:
+            if len(strong) < len(scored):
+                logger.info(
+                    "Relative-strength filter (%d-bar return vs %s): dropped %d laggard(s)",
+                    RS_LOOKBACK_BARS, _BENCHMARK, len(scored) - len(strong),
+                )
+            scored = strong
+        else:
+            logger.warning(
+                "Relative-strength filter would drop all %d candidates — skipped this run.",
+                len(scored),
+            )
+
+    ordered = _apply_theme_overlay(scored, bars_df, spy_closes)
+    final = ordered[:MAX_CANDIDATES]
 
     logger.info(
-        "Screener filter (price>=%.0f, RVOL>=%.1fx): %d/%d passed → %s",
-        MIN_PRICE, MIN_RVOL, len(final), len(symbols), final,
+        "Screener filter (price>=%.0f, RVOL>=%.1fx, RS>=%s vs %s, theme overlay): %d/%d passed → %s",
+        MIN_PRICE, MIN_RVOL, MIN_RELATIVE_STRENGTH, _BENCHMARK, len(final), len(symbols), final,
     )
     return final
 
@@ -254,8 +495,11 @@ def get_dynamic_watchlist() -> list[str]:
       2. yfinance               — day_gainers + most_actives
       3. Union and deduplicate
       4. Filter by price >= $5 and RVOL >= 1.5x using Alpaca daily bars
-      5. Sort by RVOL descending, cap at MAX_CANDIDATES
-      6. Fall back to STATIC_WATCHLIST if result is empty
+      5. Filter to names outperforming SPY over the trailing 20 bars
+         (skipped if SPY data is missing or it would drop everything)
+      6. Rank by RVOL percentile + sector-leadership and industry-cluster
+         boosts, cap at MAX_CANDIDATES
+      7. Fall back to STATIC_WATCHLIST if result is empty
 
     Returns:
         list[str]: Ticker symbols ready for analysis.
