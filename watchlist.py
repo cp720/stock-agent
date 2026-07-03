@@ -4,9 +4,9 @@
 
 WATCHLIST = [
     "LB", "ALGN", "AMAT", "AMD", "AMZN", "ANET", "ARES", "AVGO", "BK", "CASY",
-    "CAT", "CDNS", "CDW", "CIEN", "CMI", "CRWD", "CSCO", "DELL", "DHI", "EME",
+    "CAT", "CDNS", "CDW", "CIEN", "CRWD", "CSCO", "DELL", "DHI", "EME",
     "ETN", "EXPE", "FDS", "GEV", "HPE", "HPQ", "HUBB", "HUM", "INTC", "JBL",
-    "KEYS", "KKR", "MCHP", "MPWR", "MSCI", "MU", "NTAP", "NTRS", "NUE", "NWS",
-    "NXPI", "ODFL", "ON", "ORCL", "POOL", "PWR", "SNPS", "STLD", "STT", "STX",
+    "MCHP", "MPWR", "MSCI", "MU", "NTAP", "NTRS", "NUE", "NWS",
+    "ON", "ORCL", "POOL", "PWR", "SNPS", "STLD", "STT", "STX",
     "SWKS", "TER", "TGT", "TTWO", "UNH", "WDC", "WSM"
 ]
