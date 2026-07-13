@@ -86,14 +86,18 @@ RECONCILE_LOOKBACK_DAYS = 7
 # Each BUY is submitted as an Alpaca bracket order: a market entry plus two OCO
 # (one-cancels-other) exit legs that live at the broker. They protect the position
 # 24/7 — even when this program is not running — and the first leg to fill cancels
-# the other. Leg prices are fixed percentages of the entry reference price.
-STOP_LOSS_BRACKET_PCT = 0.05    # Stop-loss leg 5% below entry
+# the other. The STOP-LOSS leg is placed at the same bounded ATR distance the position
+# was SIZED for (see _entry_stop_pct), so the risk we size for and the stop we actually
+# place agree, and the stop adapts to each name's volatility (5–15% of price) instead of
+# a flat 5% that shakes high-momentum movers out on ordinary noise. The TAKE-PROFIT leg
+# is a fixed percentage above the entry reference.
 TAKE_PROFIT_BRACKET_PCT = 0.30  # Take-profit (limit) leg 30% above entry
 
-# Stop distances for ENTRY-SIDE risk sizing adapt to each stock's volatility via ATR
-# (Average True Range). stop distance = ATR_STOP_MULT × ATR, expressed as a % of price,
-# bounded by the floor/ceiling below. STOP_LOSS_PCT is the fallback used when ATR cannot
-# be computed (e.g. data error, insufficient history). Used by calculate_position_size.
+# Stop distances for ENTRY-SIDE risk sizing AND the broker-side stop-loss leg adapt to each
+# stock's volatility via ATR (Average True Range). stop distance = ATR_STOP_MULT × ATR,
+# expressed as a % of price, bounded by the floor/ceiling below. STOP_LOSS_PCT is the
+# fallback used when ATR cannot be computed (e.g. data error, insufficient history).
+# Both calculate_position_size and execute_trade's bracket go through _entry_stop_pct.
 ATR_PERIOD = 14                # ATR lookback (trading days)
 ATR_STOP_MULT = 2.5            # Risk-sizing stop reference: entry − 2.5 × ATR
 ATR_STOP_MIN_PCT = 0.05        # Stop never tighter than 5% of price
@@ -658,10 +662,11 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
     # --- Submit order ---
     try:
         if action == "BUY":
-            # Attach a broker-side OCO exit bracket: stop-loss 5% below and take-profit
-            # 30% above the entry. Since this is a market entry, the leg prices are derived
-            # from the latest trade price (a few cents of slippage vs. the actual fill is
-            # expected). GTC so the legs persist across sessions and protect 24/7.
+            # Attach a broker-side OCO exit bracket: a volatility-adjusted stop-loss (the
+            # same bounded ATR distance the position was sized for, 5–15% of price) and a
+            # take-profit 30% above the entry. Since this is a market entry, the leg prices
+            # are derived from the latest trade price (a few cents of slippage vs. the actual
+            # fill is expected). GTC so the legs persist across sessions and protect 24/7.
             ref_price = _latest_price(ticker)
             if ref_price is None or ref_price <= 0:
                 return (
@@ -669,7 +674,8 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
                     f"execution_note: Could not fetch a reference price for {ticker} to set "
                     f"the stop-loss/take-profit bracket. Order not submitted."
                 )
-            stop_price = round(ref_price * (1 - STOP_LOSS_BRACKET_PCT), 2)
+            stop_pct, stop_basis, _ = _entry_stop_pct(ticker, ref_price)
+            stop_price = round(ref_price * (1 - stop_pct), 2)
             limit_price = round(ref_price * (1 + TAKE_PROFIT_BRACKET_PCT), 2)
 
             order_request = MarketOrderRequest(
@@ -687,9 +693,9 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
             order = _wait_for_fill(order)
 
             logger.info(
-                "Bracket BUY submitted: %d shares of %s — entry ref $%.2f, stop $%.2f (-%.0f%%), "
+                "Bracket BUY submitted: %d shares of %s — entry ref $%.2f, stop $%.2f (-%.1f%%, %s), "
                 "take-profit $%.2f (+%.0f%%), order_id: %s, status: %s, filled: %s @ %s",
-                quantity, ticker, ref_price, stop_price, STOP_LOSS_BRACKET_PCT * 100,
+                quantity, ticker, ref_price, stop_price, stop_pct * 100, stop_basis,
                 limit_price, TAKE_PROFIT_BRACKET_PCT * 100, order.id, order.status,
                 order.filled_qty or 0, order.filled_avg_price or "pending"
             )
@@ -701,7 +707,7 @@ def execute_trade(ticker: str, action: str, quantity: int) -> str:
                 f"filled_qty: {order.filled_qty or 'pending'} | "
                 f"filled_price: {order.filled_avg_price or 'pending'} | "
                 f"execution_note: BUY bracket for {quantity} shares of {ticker} submitted — "
-                f"stop-loss ${stop_price:.2f} (-{STOP_LOSS_BRACKET_PCT*100:.0f}%), "
+                f"stop-loss ${stop_price:.2f} (-{stop_pct*100:.1f}%, {stop_basis}), "
                 f"take-profit ${limit_price:.2f} (+{TAKE_PROFIT_BRACKET_PCT*100:.0f}%) "
                 f"off ${ref_price:.2f} reference."
             )
@@ -953,7 +959,8 @@ def _rearm_exit_bracket(ticker: str) -> str:
         return (f"WARNING: {remaining} remaining share(s) have NO exit orders — "
                 f"could not fetch a reference price to re-arm the bracket")
 
-    stop_price = round(ref_price * (1 - STOP_LOSS_BRACKET_PCT), 2)
+    stop_pct, _, _ = _entry_stop_pct(ticker, ref_price)
+    stop_price = round(ref_price * (1 - stop_pct), 2)
     limit_price = round(ref_price * (1 + TAKE_PROFIT_BRACKET_PCT), 2)
     try:
         oco = alpaca_trading_client.submit_order(LimitOrderRequest(
@@ -1016,6 +1023,25 @@ def _bounded_stop_pct(atr: float, price: float, multiplier: float) -> float:
     return min(max(raw, ATR_STOP_MIN_PCT), ATR_STOP_MAX_PCT)
 
 
+def _entry_stop_pct(ticker: str, price: float):
+    """Bounded ATR-based stop distance (as a fraction of price) for a fresh entry.
+
+    Single source of truth for the entry stop: `calculate_position_size` sizes the
+    position off this distance and `execute_trade` places the broker-side stop-loss leg
+    at the same distance, so the risk the position is SIZED for and the stop actually
+    PLACED can never disagree. Adapts to each name's volatility — a high-momentum mover
+    whose daily range exceeds 5% gets a wider stop (up to 15%) rather than being shaken
+    out by ordinary noise; quiet names get a tighter one (floor 5%). Falls back to the
+    fixed STOP_LOSS_PCT when ATR is unavailable.
+
+    Returns (stop_pct, basis_text, atr) — atr is None when it could not be computed.
+    """
+    atr = _get_atr(ticker)
+    if atr is not None:
+        return _bounded_stop_pct(atr, price, ATR_STOP_MULT), f"ATR ${atr:.2f} x {ATR_STOP_MULT}", atr
+    return STOP_LOSS_PCT, "fixed % (ATR unavailable)", None
+
+
 # --- Risk-based Position Sizing Tool (entry side) ---
 
 @tool(show_result=True)
@@ -1026,9 +1052,9 @@ def calculate_position_size(ticker: str, conviction: float, price: float) -> dic
     The position is sized so that if an ATR-based stop-loss were hit, the loss equals a
     conviction-scaled fraction of equity (0.5% at conviction 62 -> 1.5% at conviction 100).
     Volatile names (wide ATR stop) get fewer shares, quiet names (tight stop) get more,
-    for the same dollar risk per trade. NOTE: the broker-side bracket attached at execution
-    uses a fixed STOP_LOSS_BRACKET_PCT stop, so the realized stop may be tighter than this
-    ATR sizing reference — sizing here is the conservative (risk-capping) bound.
+    for the same dollar risk per trade. The broker-side stop-loss leg attached at execution
+    is placed at this same bounded ATR distance (both go through _entry_stop_pct), so the
+    realized dollar risk matches the budget rather than being capped tighter by a flat stop.
 
     The result is capped at MAX_POSITION_PCT (15%) of equity — accounting for any existing
     position in the ticker — at available buying power, and at the MAX_SECTOR_PCT (30%)
@@ -1062,14 +1088,10 @@ def calculate_position_size(ticker: str, conviction: float, price: float) -> dic
                 * (RISK_PER_TRADE_MAX - RISK_PER_TRADE_MIN))
     risk_budget = equity * risk_pct
 
-    # Stop distance for risk sizing — bounded ATR logic (entry-side reference).
-    atr = _get_atr(ticker)
-    if atr is not None:
-        stop_pct = _bounded_stop_pct(atr, price, ATR_STOP_MULT)
-        stop_basis = f"ATR ${atr:.2f} x {ATR_STOP_MULT}"
-    else:
-        stop_pct = STOP_LOSS_PCT
-        stop_basis = "fixed % (ATR unavailable)"
+    # Stop distance for risk sizing — the SAME bounded ATR distance the broker-side
+    # stop-loss leg will be placed at (see _entry_stop_pct / execute_trade), so sized
+    # risk and placed stop agree.
+    stop_pct, stop_basis, atr = _entry_stop_pct(ticker, price)
     risk_per_share = stop_pct * price
 
     shares_by_risk = risk_budget / risk_per_share if risk_per_share > 0 else 0.0

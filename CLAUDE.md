@@ -150,21 +150,21 @@ shares         = risk_budget / risk_per_share
 
 The share count is then capped at `MAX_POSITION_PCT` (15% of equity, accounting for any existing position), available buying power, and the 30% sector-concentration cap (`MAX_SECTOR_PCT` — remaining room in the ticker's sector); the tool reports which bound was binding. Because sizing uses a **bounded ATR distance**, volatile names get smaller positions and quiet names larger ones for identical dollar risk. Example at ~$80k equity: KO (low vol) ~116 shares at conviction 65; TSLA (high vol) ~18 shares at conviction 80 — same ~$500–800 risked. Falls back to the fixed 8% stop distance when ATR is unavailable.
 
-> **Note:** sizing uses an ATR-based stop reference (5–15%), but the broker-side bracket attached at execution uses a **fixed 5% stop** (`STOP_LOSS_BRACKET_PCT`). When the ATR reference is wider than 5%, the realized stop is tighter, so actual dollar risk is **≤** the budgeted amount — sizing is the conservative bound.
+> **Note:** the broker-side stop-loss leg attached at execution is placed at the **same bounded ATR distance** (5–15%) the position was sized for — both go through `_entry_stop_pct`. So the risk sized for and the stop actually placed agree, and realized dollar risk matches the budget rather than being capped tighter by a flat stop. (The take-profit leg remains a fixed +30%.)
 
 ## Exit Management
 
 Exits are handled **broker-side**. Every BUY is submitted as an Alpaca **bracket order** (`OrderClass.BRACKET`) in `execute_trade()` — a market entry plus two OCO (one-cancels-other) exit legs that live at Alpaca:
 
-- **Stop-loss leg** — `STOP_LOSS_BRACKET_PCT` (5%) below the entry reference price
+- **Stop-loss leg** — a **volatility-adjusted** distance below the entry reference price: the same bounded ATR stop the position was sized for (`_entry_stop_pct` → `2.5 × ATR`, clamped to 5–15% of price; falls back to `STOP_LOSS_PCT` 8% when ATR is unavailable). High-momentum movers whose normal daily range exceeds 5% get a wider stop instead of being shaken out on ordinary noise; quiet names get a tighter one.
 - **Take-profit leg** — `TAKE_PROFIT_BRACKET_PCT` (30%) above the entry reference price
 
-Whichever leg fills first cancels the other. Because the legs are submitted with `TimeInForce.GTC` and live at the broker, **positions are protected 24/7 even when this program is not running** — there is no software exit pass to schedule. Since a market entry's fill price is unknown at submission, the leg prices are derived from the latest IEX trade price (`_latest_price()`), so expect a few cents of slippage versus an exact 5%/30%.
+Whichever leg fills first cancels the other. Because the legs are submitted with `TimeInForce.GTC` and live at the broker, **positions are protected 24/7 even when this program is not running** — there is no software exit pass to schedule. Since a market entry's fill price is unknown at submission, the leg prices are derived from the latest IEX trade price (`_latest_price()`), so expect a few cents of slippage versus the exact ATR-stop / +30% targets.
 
 **Consequences of the broker-side model:**
 
 - There is no `manage_exits()` and no `python pm_agent.py exits` command anymore.
-- Stops/take-profits are **fixed percentages**, not ATR-adaptive or trailing. (Position *sizing* still uses ATR; only the live stop is fixed.)
+- The stop-loss is **ATR-adaptive** (set once at entry to the bounded ATR distance) but **not trailing** — it does not ratchet up as the position gains. The take-profit is a fixed +30%.
 - When a bracket leg fills at Alpaca, this program isn't notified live, so the exit is journaled **after the fact** by reconciliation (see below), not at fill time.
 
 ### Exit Reconciliation

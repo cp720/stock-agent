@@ -401,16 +401,23 @@ def report_signal_performance():
     """Per-signal attribution: win rate and avg P&L by signal state."""
     initialize_db()
 
-    # Join closed positions -> entry decision -> signal snapshot
-    query = (OpenPosition
-             .select(OpenPosition, SignalSnapshot)
-             .join(TradeDecision, on=(OpenPosition.entry_decision == TradeDecision.id))
-             .join(SignalSnapshot, on=(SignalSnapshot.decision == TradeDecision.id))
-             .where(OpenPosition.status == 'closed'))
-
+    # For each closed position, pair it with its entry signal snapshot. Not every closed
+    # position can be paired: reconciled broker exits may have no entry decision linked
+    # (entry_decision is NULL), and not every decision has a signal snapshot logged. Skip
+    # those defensively — an unlinkable position must not crash the whole report.
     records = []
-    for pos in query:
-        sig = pos.entry_decision.signals[0]
+    skipped = 0
+    for pos in OpenPosition.select().where(OpenPosition.status == 'closed'):
+        if pos.entry_decision_id is None:
+            skipped += 1
+            continue
+        sig = (SignalSnapshot
+               .select()
+               .where(SignalSnapshot.decision == pos.entry_decision_id)
+               .first())
+        if sig is None:
+            skipped += 1
+            continue
         records.append({
             'realized_pnl': pos.realized_pnl,
             'realized_pnl_pct': pos.realized_pnl_pct,
@@ -432,12 +439,16 @@ def report_signal_performance():
 
     if not records:
         print("No signal data linked to closed positions yet.")
+        if skipped:
+            print(f"({skipped} closed position(s) skipped — no entry decision or signal snapshot linked.)")
         return
 
     df = pd.DataFrame(records)
 
     print("\nSIGNAL ATTRIBUTION ANALYSIS")
     print("=" * 60)
+    print(f"Closed positions analyzed: {len(records)}"
+          + (f"  ({skipped} skipped — no linked entry signal)" if skipped else ""))
 
     signal_analyses = [
         ('rsi_signal', ['Oversold', 'Overbought', 'Neutral']),
