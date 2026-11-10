@@ -12,7 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from news_tools import StockNewsTools
+import news_tools
+from news_tools import StockNewsTools, news_data_status, rank_news
 
 
 # ---------------------------------------------------------------------------
@@ -101,9 +102,17 @@ def _mock_urlopen(xml_content: str):
 # ===========================================================================
 
 class TestGetTickerNews:
+    """The Yahoo Finance fallback path: Alpaca returns nothing, so yfinance is used."""
 
     def setup_method(self):
         self.tools = StockNewsTools()
+
+    @pytest.fixture(autouse=True)
+    def _alpaca_has_nothing(self):
+        news_tools._reset_for_tests()
+        with patch("news_tools._fetch_alpaca_news", return_value=[]):
+            yield
+        news_tools._reset_for_tests()
 
     def test_valid_response_returns_correct_fields(self):
         mock_ticker = MagicMock()
@@ -171,6 +180,177 @@ class TestGetTickerNews:
 
         items = json.loads(result_json)
         assert items[0]["url"] == ""
+
+
+# ===========================================================================
+# get_ticker_news() — Alpaca primary path, fallback order, evidence tracking
+# ===========================================================================
+
+def _article(title, published, tagged=1, source="benzinga"):
+    return {"title": title, "summary": "s", "published": published, "source": source,
+            "url": f"https://example.com/{title.replace(' ', '-')}", "tickers_tagged": tagged}
+
+
+class TestAlpacaTickerNews:
+
+    def setup_method(self):
+        news_tools._reset_for_tests()
+        self.tools = StockNewsTools()
+
+    def teardown_method(self):
+        news_tools._reset_for_tests()
+
+    def test_alpaca_articles_are_returned_without_touching_yahoo(self):
+        articles = [_article("KO beats estimates", "2026-11-09T10:00:00+00:00")]
+        with (
+            patch("news_tools._fetch_alpaca_news", return_value=articles) as fetch,
+            patch("news_tools.yf.Ticker", side_effect=AssertionError("yahoo called")),
+        ):
+            items = json.loads(self.tools.get_ticker_news("ko"))
+        fetch.assert_called_once_with("KO")
+        assert items[0]["title"] == "KO beats estimates"
+        assert items[0]["tickers_tagged"] == 1
+        status = news_data_status("KO")
+        assert (status["ok"], status["articles"], status["feed"]) == (True, 1, "alpaca")
+
+    def test_alpaca_failure_falls_back_to_yahoo(self):
+        mock_ticker = MagicMock()
+        mock_ticker.get_news.return_value = SAMPLE_YF_NEWS
+        with (
+            patch("news_tools._fetch_alpaca_news", side_effect=RuntimeError("503")),
+            patch("news_tools.yf.Ticker", return_value=mock_ticker),
+        ):
+            items = json.loads(self.tools.get_ticker_news("AAPL"))
+        assert len(items) == 2
+        assert news_data_status("AAPL")["feed"] == "yahoo"
+
+    def test_both_sources_failing_returns_error_and_no_evidence(self):
+        mock_ticker = MagicMock()
+        mock_ticker.get_news.side_effect = Exception("YAHOO DOWN")
+        with (
+            patch("news_tools._fetch_alpaca_news", side_effect=RuntimeError("503")),
+            patch("news_tools.yf.Ticker", return_value=mock_ticker),
+        ):
+            result = json.loads(self.tools.get_ticker_news("AAPL"))
+        assert "alpaca: 503" in result["error"]
+        assert "yahoo: YAHOO DOWN" in result["error"]
+        status = news_data_status("AAPL")
+        assert status["ok"] is False
+        assert "no news source returned any article" in status["note"]
+
+    def test_no_articles_anywhere_is_an_empty_list_not_an_error(self):
+        mock_ticker = MagicMock()
+        mock_ticker.get_news.return_value = []
+        with (
+            patch("news_tools._fetch_alpaca_news", return_value=[]),
+            patch("news_tools.yf.Ticker", return_value=mock_ticker),
+        ):
+            assert json.loads(self.tools.get_ticker_news("AAPL")) == []
+        assert news_data_status("AAPL")["ok"] is False
+
+    def test_index_symbols_skip_alpaca(self):
+        mock_ticker = MagicMock()
+        mock_ticker.get_news.return_value = SAMPLE_YF_NEWS
+        with (
+            patch("news_tools._fetch_alpaca_news") as fetch,
+            patch("news_tools.yf.Ticker", return_value=mock_ticker),
+        ):
+            items = json.loads(self.tools.get_ticker_news("^GSPC"))
+        fetch.assert_not_called()
+        assert len(items) == 2
+
+    def test_yahoo_style_symbol_is_converted_for_alpaca(self):
+        with patch("news_tools._fetch_alpaca_news",
+                   return_value=[_article("a", "2026-11-09T10:00:00+00:00")]) as fetch:
+            self.tools.get_ticker_news("BRK-B")
+        fetch.assert_called_once_with("BRK.B")
+        assert news_data_status("BRK.B")["ok"] is True
+
+    def test_fetch_alpaca_news_maps_the_api_model(self):
+        from datetime import datetime, timezone
+        article = MagicMock(
+            headline="KO raises dividend", summary="x" * 400, source="benzinga",
+            url="https://example.com/ko", symbols=["KO", "PEP"],
+            created_at=datetime(2026, 11, 9, 14, 30, tzinfo=timezone.utc),
+        )
+        client = MagicMock()
+        client.get_news.return_value.data = {"news": [article]}
+        with patch("news_tools._get_news_client", return_value=client):
+            items = news_tools._fetch_alpaca_news("KO")
+        request = client.get_news.call_args.args[0]
+        assert request.symbols == "KO"
+        assert request.limit == news_tools.NEWS_FETCH_LIMIT
+        assert items == [{
+            "title": "KO raises dividend", "summary": "x" * 350,
+            "published": "2026-11-09T14:30:00+00:00", "source": "benzinga",
+            "url": "https://example.com/ko", "tickers_tagged": 2,
+        }]
+
+
+class TestRankNews:
+
+    def test_focused_articles_come_before_broad_ones(self):
+        items = [
+            _article("Sectors rise Monday", "2026-11-09T16:00:00+00:00", tagged=33),
+            _article("KO insider sale", "2026-11-05T10:00:00+00:00", tagged=1),
+        ]
+        ranked = rank_news(items, max_results=8)
+        assert [i["title"] for i in ranked] == ["KO insider sale", "Sectors rise Monday"]
+
+    def test_newest_first_within_a_group(self):
+        items = [
+            _article("older", "2026-11-03T10:00:00+00:00"),
+            _article("newer", "2026-11-08T10:00:00+00:00"),
+        ]
+        assert [i["title"] for i in rank_news(items, 8)] == ["newer", "older"]
+
+    def test_three_symbols_is_still_focused_four_is_not(self):
+        items = [
+            _article("four", "2026-11-09T10:00:00+00:00", tagged=4),
+            _article("three", "2026-11-01T10:00:00+00:00", tagged=3),
+        ]
+        assert [i["title"] for i in rank_news(items, 8)] == ["three", "four"]
+
+    def test_duplicate_headlines_are_dropped(self):
+        items = [
+            _article("KO beats", "2026-11-09T10:00:00+00:00", source="benzinga"),
+            _article("ko beats ", "2026-11-09T09:00:00+00:00", source="fiscal.ai"),
+        ]
+        ranked = rank_news(items, 8)
+        assert len(ranked) == 1
+        assert ranked[0]["source"] == "benzinga"
+
+    def test_max_results_keeps_the_most_relevant(self):
+        items = [_article(f"broad {n}", f"2026-11-09T1{n}:00:00+00:00", tagged=20) for n in range(5)]
+        items.append(_article("focused", "2026-11-01T10:00:00+00:00", tagged=1))
+        ranked = rank_news(items, max_results=2)
+        assert ranked[0]["title"] == "focused"
+        assert len(ranked) == 2
+
+
+class TestNewsDataStatus:
+
+    def setup_method(self):
+        news_tools._reset_for_tests()
+
+    def teardown_method(self):
+        news_tools._reset_for_tests()
+
+    def test_no_call_made(self):
+        status = news_data_status("KO")
+        assert status["ok"] is False
+        assert "made no company-news call" in status["note"]
+
+    def test_stale_fetch_does_not_count(self):
+        with patch("news_tools.time.monotonic", return_value=1000.0):
+            news_tools._record_news_fetch("KO", 5, "alpaca")
+        with patch("news_tools.time.monotonic",
+                   return_value=1000.0 + news_tools.NEWS_DATA_MAX_AGE_S + 1):
+            assert news_data_status("KO")["ok"] is False
+
+    def test_other_tickers_do_not_count(self):
+        news_tools._record_news_fetch("XLP", 5, "alpaca")
+        assert news_data_status("KO")["ok"] is False
 
 
 # ===========================================================================

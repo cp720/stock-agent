@@ -25,6 +25,7 @@ from alpaca.common.exceptions import APIError
 from fundamental_analyst import fundamental_analyst_agent
 from technical_analyst import technical_analyst_agent, latest_technicals
 from fundamental_tools import fundamental_data_status
+from news_tools import news_data_status
 from market_news_analyst import market_news_analyst_agent
 from instructions.pm_instructions import PM_INSTRUCTIONS
 from watchlist import WATCHLIST
@@ -1671,6 +1672,22 @@ def decide_and_execute(
         )
         fundamental_score = None
 
+    # --- News evidence check ---
+    # Sentiment moves conviction by up to 15 points either way. If no news source
+    # returned a single article for this ticker this run, a non-Neutral sentiment has
+    # nothing behind it, so it is neutralized (0 points) rather than trusted.
+    # critical_risk is deliberately NOT gated: it can only trim a held position, and
+    # wrongly ignoring a real fraud/bankruptcy flag costs more than a wrong trim.
+    reported_sentiment = sentiment
+    news_data = news_data_status(ticker)
+    news_discarded = sentiment != "Neutral" and not news_data["ok"]
+    if news_discarded:
+        logger.warning(
+            "Neutralizing %s news sentiment for %s — %s.",
+            sentiment, ticker, news_data["note"],
+        )
+        sentiment = "Neutral"
+
     # --- Inputs gathered by code, not the LLM ---
     try:
         tech = latest_technicals(ticker)
@@ -1787,7 +1804,13 @@ def decide_and_execute(
         )
     else:
         parts.append("Fundamental score unavailable.")
-    parts.append(f"News {sentiment}" + (f" — {news_summary}" if news_summary else "."))
+    if news_discarded:
+        parts.append(
+            f"News sentiment {reported_sentiment} DISCARDED — {news_data['note']}; "
+            f"scored as Neutral."
+        )
+    else:
+        parts.append(f"News {sentiment}" + (f" — {news_summary}" if news_summary else "."))
     if held_qty is None:
         parts.append("Position: unknown (positions unavailable).")
     elif held:
@@ -1844,7 +1867,11 @@ def decide_and_execute(
         ),
         news_sentiment=sentiment,
         critical_risk=critical_risk,
-        news_summary=news_summary or None,
+        news_summary=(
+            f"DISCARDED sentiment {reported_sentiment} ({news_data['note']})"
+            + (f": {news_summary}" if news_summary else "")
+            if news_discarded else (news_summary or None)
+        ),
     )
 
     logger.info(
@@ -1861,6 +1888,8 @@ def decide_and_execute(
         "conviction_breakdown": conviction.formula() if conviction else None,
         "fundamental_score_used": fundamental_score,
         "fundamental_data": fundamental_data["note"],
+        "news_sentiment_used": sentiment,
+        "news_data": news_data["note"],
         "held_before": held_qty,
         "execution_status": status,
         "order_id": order_id,

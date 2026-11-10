@@ -10,7 +10,8 @@ An AI-powered multi-agent stock trading system that analyzes equities using tech
 pm_agent.py          ← Entry point; orchestrates the Team + executes trades
 ├── fundamental_analyst.py   ← Fundamental Analyst Agent (yFinance via fundamental_tools.TrackedYFinanceTools)
 ├── technical_analyst.py     ← Technical Analyst Agent (Alpaca + pandas-ta)
-└── market_news_analyst.py   ← Market News Analyst Agent (DuckDuckGo)
+└── market_news_analyst.py   ← Market News Analyst Agent (news_tools: Alpaca News API → Yahoo fallback, Google News RSS for macro)
+news_tools.py        ← News toolkit + per-ticker record of whether any news was actually retrieved
 fundamental_tools.py ← YFinanceTools wrapper that records whether real fundamental data was fetched per ticker
 decision.py          ← Deterministic decision math: conviction score, BUY/SELL/HOLD mapping, risk-flag size cuts (pure — no LLM, no broker calls)
 screener.py          ← Dynamic watchlist generator (Alpaca ScreenerClient + yFinance)
@@ -33,7 +34,7 @@ watchlist.py         ← Static fallback watchlist (used if screener returns 0 r
 |---|---|
 | `agno` | Agent/Team framework |
 | `openai` | LLM backend (GPT-4.1) |
-| `alpaca-py` | Historical data + paper trading |
+| `alpaca-py` | Historical data, company news (`NewsClient`), paper trading |
 | `yfinance` | Fundamental data |
 | `pandas-ta-openbb` | Technical indicators (RSI, ROC) |
 | `peewee` | ORM for trade journal (SQLite) |
@@ -96,7 +97,7 @@ Each run, `screener.py` replaces the static watchlist with a market-driven candi
 Sector/industry membership comes from yFinance `.get_info()` and is cached permanently in `data/sector_cache.json` (one lookup per ticker, ever; failed lookups are not cached so an outage can't poison the cache). If sector data or SPY bars are unavailable, ranking degrades to pure RVOL-descending order.
 
 **Scalability path (future):**
-- News heat layer — yfinance `.get_news()` count in last 24h as a tiebreaker
+- News heat layer — article count from Alpaca's News API (`news_tools._fetch_alpaca_news`) in the last 24h as a tiebreaker
 - Earnings calendar filter — avoid or target earnings via yfinance `.calendar`
 - Sector concentration cap — limit to N tickers per sector
 - FMP fundamental pre-filter — eliminate junk before running full analysis
@@ -140,6 +141,7 @@ LLMs are kept off the decision and execution path. The models supply only three 
 
 - **Same numbers the analyst saw** — `get_technical_indicators` caches its latest result per symbol (15 min); `latest_technicals()` reuses it so the conviction score is computed from the exact read the Technical Analyst reported, not a second fetch of a moving intraday bar.
 - **Fundamental score must be backed by data** — the Fundamental Analyst uses `TrackedYFinanceTools` (`fundamental_tools.py`), which records per ticker whether each Yahoo call returned real data. Errors, empty results, and outage "skeleton" responses (identity fields present, every number null) count as failures. `decide_and_execute` accepts the score only if `get_stock_fundamentals`, `get_company_info`, or `get_key_financial_ratios` returned real data for that ticker in the last 30 minutes. Otherwise the score is **discarded**, which is treated like a missing score (HOLD), and the thesis plus `signal_snapshots.fundamental_key_metric` record `DISCARDED score N (reason)`. This catches both a Yahoo outage and a model that never called its tools. Income statements and analyst recommendations are tracked but don't count as evidence by themselves.
+- **News sentiment must be backed by retrieved news** — `get_ticker_news` (`news_tools.py`) pulls the last 10 days of symbol-tagged articles from Alpaca's News API (same market-data keys), falling back to Yahoo Finance when Alpaca fails, has nothing, or can't take the symbol (indexes like `^GSPC`). Results are de-duplicated by headline and ranked company-focused first: articles tagged with ≤ `FOCUSED_MAX_SYMBOLS` (3) symbols come before broad multi-ticker market pieces, newest first within each group; each item carries `tickers_tagged`. Every call records how many articles came back for that ticker. If none did in the last 30 minutes, `decide_and_execute` scores a non-Neutral sentiment as **Neutral** (0 points) and records `DISCARDED sentiment X (reason)` in the thesis and `signal_snapshots.news_summary`. `critical_risk` is deliberately **not** gated by this check — it can only trim a held position, and ignoring a real fraud/bankruptcy flag costs more than a wrong trim.
 - **Fails closed** — invalid arguments return an `error` (nothing traded or journaled). Missing technicals, a missing fundamental score, or unavailable positions can only produce HOLD; the one exception is a `CRITICAL_RISK` SELL of a known held position, which needs no score.
 - **To change scoring weights or thresholds, edit `decision.py`** — not the prompt. `instructions/pm_instructions.py` no longer contains any math.
 - `decision.py` has no Alpaca/Agno imports, so a backtest can call `compute_conviction` / `decide_action` directly.

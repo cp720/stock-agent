@@ -35,7 +35,7 @@ The **Portfolio Management Team** (`pm_agent.py`) is an [Agno](https://github.co
 |---|---|---|
 | **Technical Analyst** | 60-day OHLCV from Alpaca, indicators via `pandas-ta` (RSI-14, ROC-10, ADX, ATR, and more) | Bullish/bearish vote tally |
 | **Fundamental Analyst** | yFinance (valuation ratios, earnings, analyst consensus) | Fundamental score 1–10 |
-| **Market News Analyst** | Custom toolkit (`news_tools.py`): yFinance company news + Google News RSS — no extra API key | News sentiment |
+| **Market News Analyst** | Custom toolkit (`news_tools.py`): Alpaca News API for company news (Yahoo Finance fallback) + Google News RSS for macro — no extra API key | News sentiment |
 
 The PM agent then hands the analysts' three judgments (fundamental score, news sentiment, critical-risk flag) to a single `decide_and_execute` call. From there everything is deterministic Python — conviction scoring (`decision.py`), sizing, execution, and journaling — so LLMs stay off the decision and execution path.
 

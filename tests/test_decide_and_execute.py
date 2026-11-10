@@ -53,6 +53,12 @@ _DATA_NONE = {"ok": False, "succeeded": [], "failed": [],
               "note": "the Fundamental Analyst made no fundamental data calls for this ticker"}
 
 
+_NEWS_OK = {"ok": True, "articles": 6, "feed": "alpaca",
+            "note": "6 article(s) retrieved from alpaca"}
+_NEWS_NONE = {"ok": False, "articles": 0, "feed": None,
+              "note": "no news source returned any article for this ticker"}
+
+
 @pytest.fixture
 def run(in_memory_db):
     """Call decide_and_execute with every external seam patched.
@@ -61,7 +67,8 @@ def run(in_memory_db):
     """
     def _run(
         tech=None, held=None, size=None, risk=None, execution=None,
-        tech_missing=False, positions_error=None, fundamental_data=None, **kwargs,
+        tech_missing=False, positions_error=None, fundamental_data=None,
+        news_data=None, **kwargs,
     ):
         client = MagicMock()
         client.get_account.return_value = make_mock_account(equity=100_000.0, cash=50_000.0)
@@ -90,6 +97,7 @@ def run(in_memory_db):
             patch("pm_agent._run_execute", mocks.execute),
             patch("pm_agent.fundamental_data_status",
                   return_value=fundamental_data or _DATA_OK),
+            patch("pm_agent.news_data_status", return_value=news_data or _NEWS_OK),
         ):
             return decide_and_execute.entrypoint(**args), mocks
     return _run
@@ -318,6 +326,63 @@ class TestFundamentalEvidence:
         thesis = TradeDecision.get().thesis
         assert "Fundamental score unavailable." in thesis
         assert "DISCARDED" not in thesis
+
+
+# ===========================================================================
+# News evidence check — sentiment with no retrieved news is scored as Neutral
+# ===========================================================================
+
+class TestNewsEvidence:
+
+    def test_unbacked_positive_sentiment_is_neutralized(self, run):
+        """6/8 × Moderate (28.7) + score 8 (32) = 60.7. Positive (+15) would make it a
+        BUY at 75.7; with no news retrieved it scores Neutral and stays a HOLD."""
+        tech = _tech(bullish_votes=6, signal_confidence="Moderate")
+        result, mocks = run(tech=tech, news_data=_NEWS_NONE, news_summary="Great quarter.")
+        assert result["conviction"] == 60.7
+        assert result["action"] == "HOLD"
+        assert result["news_sentiment_used"] == "Neutral"
+        assert result["news_data"] == _NEWS_NONE["note"]
+        mocks.execute.assert_not_called()
+
+        assert "News sentiment Positive DISCARDED" in TradeDecision.get().thesis
+        snap = SignalSnapshot.get()
+        assert snap.news_sentiment == "Neutral"
+        assert snap.news_summary.startswith("DISCARDED sentiment Positive (")
+        assert snap.news_summary.endswith(": Great quarter.")
+
+    def test_unbacked_negative_sentiment_cannot_trigger_a_sell(self, run):
+        """3/8 × High (16.9) + score 6 (24) = 40.9 → HOLD. Negative (-15) would be 25.9,
+        a SELL of the held position; neutralized, it stays a HOLD."""
+        tech = _tech(bullish_votes=3, overall_signal="Neutral")
+        result, mocks = run(tech=tech, held={"NVDA": 40}, fundamental_score=6,
+                            news_sentiment="Negative", news_data=_NEWS_NONE)
+        assert result["conviction"] == 40.9
+        assert result["action"] == "HOLD"
+        mocks.execute.assert_not_called()
+
+    def test_backed_sentiment_is_used(self, run):
+        tech = _tech(bullish_votes=6, signal_confidence="Moderate")
+        result, _ = run(tech=tech, news_data=_NEWS_OK)
+        assert result["conviction"] == 75.7
+        assert result["action"] == "BUY"
+        assert result["news_sentiment_used"] == "Positive"
+        assert "DISCARDED" not in TradeDecision.get().thesis
+
+    def test_neutral_sentiment_without_news_is_not_flagged(self, run):
+        result, _ = run(news_sentiment="Neutral", news_data=_NEWS_NONE, news_summary="Quiet.")
+        thesis = TradeDecision.get().thesis
+        assert "DISCARDED" not in thesis
+        assert "News Neutral — Quiet." in thesis
+        assert SignalSnapshot.get().news_summary == "Quiet."
+
+    def test_critical_risk_is_honoured_even_without_retrieved_news(self, run):
+        result, mocks = run(
+            news_data=_NEWS_NONE, held={"NVDA": 60}, critical_risk=True,
+            news_sentiment="Negative", execution=dict(TestSell._EXECUTED_SELL),
+        )
+        assert result["action"] == "SELL"
+        mocks.execute.assert_called_once_with("NVDA", "SELL", 30)
 
 
 # ===========================================================================

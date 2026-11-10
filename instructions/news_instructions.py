@@ -14,7 +14,18 @@ NEWS_INSTRUCTIONS = [
         "(pass the company ticker, or an ETF like 'XLK' for tech, 'XLE' for energy, 'SPY' for broad market)\n"
         "  - 'search_financial_news'  — use for macro and sector free-text queries "
         "(Federal Reserve, CPI, jobs data, sector trends)\n\n"
-        "Always call both tools at least once. Never skip a step due to a prior tool result."
+        "Always call both tools at least once. Never skip a step due to a prior tool result.\n\n"
+
+        "'get_ticker_news' lists articles about the company itself first. Each article's "
+        "'tickers_tagged' says how many symbols it is tagged with: 1-3 means the article is "
+        "about this company; a larger number means a broad market or sector piece that merely "
+        "mentions it. Base the company view on the focused articles and treat broad pieces as "
+        "sector/macro colour.\n\n"
+
+        "Base everything on what the tools returned in THIS conversation. If 'get_ticker_news' "
+        "returns an empty list or an 'error' for the company, say so plainly, do NOT fill the gap "
+        "from memory, and report SENTIMENT: Neutral. A non-Neutral sentiment with no retrieved "
+        "company news is discarded by the trading system anyway."
     ),
 
     # --- Step 1: Macro & Market News ---
