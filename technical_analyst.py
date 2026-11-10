@@ -1,8 +1,9 @@
+import time
 import numpy as np
 import pandas as pd
 import pandas_ta as ta
 from config import ALPACA_API_KEY, ALPACA_SECRET_KEY, OPENAI_API_KEY
-from typing import List
+from typing import List, Optional
 from pydantic import BaseModel, Field
 from datetime import datetime, timedelta
 from agno.agent import Agent
@@ -174,6 +175,13 @@ class TechnicalIndicatorResults(BaseModel):
     )
 
     # --- Synthesized Signal ---
+    bullish_votes: int = Field(
+        ...,
+        description=(
+            "Number of the 8 indicator votes that are bullish (0–8). This is the X in the "
+            "'X of 8 bullish' tally — report it verbatim, do not recount the votes."
+        )
+    )
     overall_signal: str = Field(
         ...,
         description=(
@@ -182,6 +190,14 @@ class TechnicalIndicatorResults(BaseModel):
             "Weighted by signal_confidence — in Low-confidence (Ranging) markets, note that votes are less reliable."
         )
     )
+
+
+# Most recent result per symbol, written by get_technical_indicators(). The PM's
+# deterministic decision path reads it via latest_technicals() so the conviction
+# score is computed from the SAME numbers the Technical Analyst just reported,
+# instead of a second fetch whose partial intraday bar may have moved.
+_TECH_CACHE: dict = {}             # SYMBOL -> (monotonic timestamp, TechnicalIndicatorResults)
+TECH_CACHE_MAX_AGE_S = 900         # reuse an analyst result for up to 15 minutes
 
 
 @tool(show_result=True)
@@ -423,6 +439,7 @@ def get_technical_indicators(symbols: List[str]) -> List[TechnicalIndicatorResul
                 bb_percent_b > 0.50,                  # Price in upper half of BB = bullish
                 adx_direction == "Bullish",           # +DI > -DI = bullish
             ])
+            bullish_votes = int(bullish_votes)
             bearish_votes = 8 - bullish_votes
 
             if bullish_votes >= 5:
@@ -474,8 +491,10 @@ def get_technical_indicators(symbols: List[str]) -> List[TechnicalIndicatorResul
                 macd_divergence=macd_divergence,
                 reversal_alert=reversal_alert,
                 reversal_factors=reversal_factors,
+                bullish_votes=bullish_votes,
                 overall_signal=overall_signal,
             ))
+            _TECH_CACHE[symbol.upper()] = (time.monotonic(), results[-1])
 
         except KeyError:
             logger.error("No data returned for symbol '%s' — it may be an invalid ticker.", symbol)
@@ -483,6 +502,26 @@ def get_technical_indicators(symbols: List[str]) -> List[TechnicalIndicatorResul
             logger.error("Unexpected error processing %s: %s", symbol, e)
 
     return results
+
+
+def latest_technicals(
+    symbol: str, max_age_s: float = TECH_CACHE_MAX_AGE_S
+) -> Optional[TechnicalIndicatorResults]:
+    """Technical indicators for one symbol, for code (not LLM) consumers.
+
+    Returns the result the Technical Analyst's tool call produced if it is at most
+    `max_age_s` old; otherwise computes fresh. Returns None when no data is available
+    (invalid ticker, insufficient history, data error).
+    """
+    key = symbol.upper()
+    hit = _TECH_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] <= max_age_s:
+        return hit[1]
+    for result in get_technical_indicators.entrypoint([key]):
+        if result.symbol.upper() == key:
+            return result
+    return None
+
 
 model = OpenAIChat(id="gpt-4.1", temperature=0.2, api_key=OPENAI_API_KEY)
 

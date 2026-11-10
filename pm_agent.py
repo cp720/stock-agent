@@ -18,16 +18,20 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 from alpaca.trading.requests import (
     MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
-    TakeProfitRequest, StopLossRequest,
+    TakeProfitRequest, StopLossRequest, ReplaceOrderRequest,
 )
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
 from alpaca.common.exceptions import APIError
 from fundamental_analyst import fundamental_analyst_agent
-from technical_analyst import technical_analyst_agent
+from technical_analyst import technical_analyst_agent, latest_technicals
 from market_news_analyst import market_news_analyst_agent
 from instructions.pm_instructions import PM_INSTRUCTIONS
 from watchlist import WATCHLIST
 from screener import _get_sector_industry
+from decision import (
+    compute_conviction, decide_action, sell_quantity, risk_size_multiplier,
+    normalize_sentiment, BUY_THRESHOLD, SELL_FRACTION,
+)
 from logger import get_logger
 
 logger = get_logger(__name__)
@@ -93,6 +97,16 @@ RECONCILE_LOOKBACK_DAYS = 7
 # is a fixed percentage above the entry reference.
 TAKE_PROFIT_BRACKET_PCT = 0.30  # Take-profit (limit) leg 30% above entry
 
+# --- Trailing-stop Ratchet (manage_trailing_stops) ---
+# The entry bracket's stop never moves on its own, so a position that runs up and
+# reverses round-trips back to a full loss. Each scan (and `python pm_agent.py trail`)
+# ratchets stops UP on winners: once the high-water mark is TRAIL_ARM_R stop-distances
+# above entry, the stop moves to max(breakeven, HWM − stop-distance). Stops never move
+# down, and this pass never force-sells — if price already fell back through the
+# would-be trail level, the existing stop stays in force.
+TRAIL_ARM_R = 1.0                   # Arm the ratchet once the position has been up ≥ 1R
+TRAIL_MIN_IMPROVEMENT_PCT = 0.0025  # Skip cancel/replace churn for moves < 0.25% of price
+
 # Stop distances for ENTRY-SIDE risk sizing AND the broker-side stop-loss leg adapt to each
 # stock's volatility via ATR (Average True Range). stop distance = ATR_STOP_MULT × ATR,
 # expressed as a % of price, bounded by the floor/ceiling below. STOP_LOSS_PCT is the
@@ -111,7 +125,7 @@ STOP_LOSS_PCT = 0.08           # Fallback hard stop when ATR is unavailable
 # for the same dollar risk per trade.
 RISK_PER_TRADE_MIN = 0.005     # Risk 0.5% of equity at the BUY threshold (conviction 62)
 RISK_PER_TRADE_MAX = 0.015     # Risk 1.5% of equity at max conviction (100)
-BUY_CONVICTION_FLOOR = 62.0    # Conviction at which BUY sizing begins (matches Phase 3)
+BUY_CONVICTION_FLOOR = BUY_THRESHOLD  # Conviction at which BUY sizing begins (decision.py)
 
 # --- Save Recommendation Tool ---
 @tool(show_result=True)
@@ -936,6 +950,28 @@ def _cancel_open_orders(ticker: str, timeout_s: float = 10.0, poll_s: float = 1.
     return False
 
 
+def _submit_oco_exit(ticker: str, qty: int, stop_price: float, limit_price: float):
+    """Submit an OCO stop-loss/take-profit pair on held shares.
+
+    Returns the order, or None on rejection (caller decides how to restore protection).
+    """
+    try:
+        oco = alpaca_trading_client.submit_order(LimitOrderRequest(
+            symbol=ticker,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OCO,
+            take_profit=TakeProfitRequest(limit_price=limit_price),
+            stop_loss=StopLossRequest(stop_price=stop_price),
+        ))
+        return oco
+    except APIError as e:
+        logger.error("OCO submit failed for %d %s (stop $%.2f / take-profit $%.2f): %s",
+                     qty, ticker, stop_price, limit_price, e.message)
+        return None
+
+
 def _rearm_exit_bracket(ticker: str) -> str:
     """Re-attach an OCO stop-loss/take-profit to shares remaining after a partial SELL.
 
@@ -962,25 +998,15 @@ def _rearm_exit_bracket(ticker: str) -> str:
     stop_pct, _, _ = _entry_stop_pct(ticker, ref_price)
     stop_price = round(ref_price * (1 - stop_pct), 2)
     limit_price = round(ref_price * (1 + TAKE_PROFIT_BRACKET_PCT), 2)
-    try:
-        oco = alpaca_trading_client.submit_order(LimitOrderRequest(
-            symbol=ticker,
-            qty=remaining,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.GTC,
-            order_class=OrderClass.OCO,
-            take_profit=TakeProfitRequest(limit_price=limit_price),
-            stop_loss=StopLossRequest(stop_price=stop_price),
-        ))
-        logger.info(
-            "Re-armed OCO exits on %d remaining %s: stop $%.2f / take-profit $%.2f (order %s).",
-            remaining, ticker, stop_price, limit_price, oco.id)
-        return (f"re-armed stop ${stop_price:.2f} / take-profit ${limit_price:.2f} "
-                f"on {remaining} remaining share(s)")
-    except APIError as e:
-        logger.error("Failed to re-arm OCO exits for %s: %s", ticker, e.message)
+    oco = _submit_oco_exit(ticker, remaining, stop_price, limit_price)
+    if oco is None:
         return (f"WARNING: {remaining} remaining share(s) have NO exit orders — "
-                f"re-arm failed: {e.message}")
+                f"re-arm failed")
+    logger.info(
+        "Re-armed OCO exits on %d remaining %s: stop $%.2f / take-profit $%.2f (order %s).",
+        remaining, ticker, stop_price, limit_price, oco.id)
+    return (f"re-armed stop ${stop_price:.2f} / take-profit ${limit_price:.2f} "
+            f"on {remaining} remaining share(s)")
 
 
 def _get_atr(ticker: str, period: int = ATR_PERIOD) -> Optional[float]:
@@ -1040,6 +1066,229 @@ def _entry_stop_pct(ticker: str, price: float):
     if atr is not None:
         return _bounded_stop_pct(atr, price, ATR_STOP_MULT), f"ATR ${atr:.2f} x {ATR_STOP_MULT}", atr
     return STOP_LOSS_PCT, "fixed % (ATR unavailable)", None
+
+
+def _update_high_water_mark(ticker: str, entry_price: float, current_price: float) -> float:
+    """Return the position's high-water mark and persist it to the open journal lots.
+
+    The HWM is the highest daily high since the oldest open lot's entry date (plus the
+    entry and current prices as floors). Persisting it on open_positions.high_water_mark
+    makes the trail survive restarts and price spikes between runs. When the journal has
+    no lot for the ticker (journaling gap), the HWM degrades to the highest directly
+    observed price — trailing still works, just without inter-run memory.
+
+    Note: the entry-day bar's high can pre-date the actual fill (a morning spike before a
+    2pm entry), which can only make the trail slightly tighter — never looser.
+    """
+    hwm = max(entry_price, current_price)
+    lots = []
+    entry_date = None
+    if JOURNAL_ENABLED:
+        try:
+            initialize_db()
+            lots = list(OpenPosition.select().where(
+                (OpenPosition.ticker == ticker) & (OpenPosition.status == 'open')))
+            for lot in lots:
+                if lot.high_water_mark:
+                    hwm = max(hwm, float(lot.high_water_mark))
+                ed = lot.entry_date
+                if isinstance(ed, str):
+                    try:
+                        ed = datetime.fromisoformat(ed)
+                    except ValueError:
+                        ed = None
+                if ed is not None and (entry_date is None or ed < entry_date):
+                    entry_date = ed
+        except Exception as e:
+            logger.warning("HWM journal lookup failed for %s: %s — using observed prices.", ticker, e)
+
+    if entry_date is not None:
+        try:
+            start = entry_date if entry_date.tzinfo else entry_date.replace(tzinfo=timezone.utc)
+            bars = alpaca_data_client.get_stock_bars(StockBarsRequest(
+                symbol_or_symbols=[ticker], timeframe=TimeFrame.Day,
+                start=start, end=datetime.now(timezone.utc),
+                adjustment='split', feed=DataFeed.IEX))
+            df = bars.df
+            if df is not None and not df.empty:
+                hwm = max(hwm, float(df.loc[ticker]['high'].max()))
+        except Exception as e:
+            logger.warning("HWM bars fetch failed for %s: %s — using observed prices.", ticker, e)
+
+    if lots:
+        try:
+            OpenPosition.update(high_water_mark=hwm).where(
+                (OpenPosition.ticker == ticker) & (OpenPosition.status == 'open')).execute()
+        except Exception as e:
+            logger.warning("HWM persist failed for %s: %s", ticker, e)
+    return hwm
+
+
+def manage_trailing_stops() -> int:
+    """Ratchet broker-side stop-loss legs UP on winning positions (never down).
+
+    The entry bracket's stop is set once at the bounded ATR distance below entry and
+    never moves, so a position that runs +20% and reverses round-trips back to a full
+    -1R loss. This pass converts those round-trips into breakeven-or-better exits:
+
+      1. Track each position's high-water mark (highest daily high since entry,
+         persisted in open_positions.high_water_mark between runs).
+      2. Once the HWM is >= TRAIL_ARM_R stop-distances above entry (the position has
+         been up >= 1R), ratchet the stop to max(entry, HWM - stop-distance) —
+         breakeven first, then a bounded-ATR-width trail below the high.
+      3. Stops only ever move up; the existing take-profit leg price is preserved.
+      4. A position found with NO open exit orders gets its protection restored
+         (at least a bounded-ATR stop below the current price).
+
+    Deliberately conservative: this pass never initiates a market SELL. If price has
+    already fallen back through the would-be trail level between runs, the existing
+    stop stays in force rather than being jammed up against the market. Positions are
+    only ratcheted when this runs (scan start / `python pm_agent.py trail`); between
+    runs the last-set broker-side stop still protects 24/7.
+
+    Returns the number of positions whose protection was moved or restored.
+    """
+    try:
+        positions = alpaca_trading_client.get_all_positions()
+    except APIError as e:
+        logger.error("Trailing pass: could not list positions: %s", e.message)
+        return 0
+    if not positions:
+        logger.info("Trailing pass: no open positions.")
+        return 0
+
+    moved = 0
+    for pos in positions:
+        ticker = pos.symbol
+        try:
+            qty = int(float(pos.qty))
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue  # long-only system
+
+        entry = float(pos.avg_entry_price)
+        current = _latest_price(ticker) or float(pos.current_price or 0)
+        if current <= 0:
+            logger.warning("Trailing pass: no price for %s — skipping.", ticker)
+            continue
+
+        hwm = _update_high_water_mark(ticker, entry, current)
+        stop_pct, stop_basis, _ = _entry_stop_pct(ticker, current)
+
+        # Existing exit legs. A bracket/OCO stop sibling sits in HELD status and does
+        # NOT appear in a QueryOrderStatus.OPEN listing (only the take-profit limit
+        # does), so fetch ALL recent orders and keep the live ones client-side.
+        try:
+            all_orders = alpaca_trading_client.get_orders(filter=GetOrdersRequest(
+                status=QueryOrderStatus.ALL, symbols=[ticker], limit=100))
+        except APIError as e:
+            logger.error("Trailing pass: could not list orders for %s: %s — skipping.",
+                         ticker, e.message)
+            continue
+        LIVE = {"new", "accepted", "held", "partially_filled", "pending_new"}
+        LIMBO = {"pending_cancel", "pending_replace"}
+        live_sells, in_limbo = [], False
+        for oo in all_orders:
+            if not str(oo.side).lower().endswith("sell"):
+                continue
+            status = str(oo.status).lower().rsplit(".", 1)[-1]
+            if status in LIMBO:
+                in_limbo = True
+            elif status in LIVE:
+                live_sells.append(oo)
+        if in_limbo:
+            # A cancel/replace from a previous run hasn't settled (common after hours).
+            # The OCO's fate is unknowable right now — touch nothing; the next pass
+            # sees the settled state and restores protection if the legs died.
+            logger.warning("Trailing pass: %s has orders in pending_cancel/replace — "
+                           "skipping until they settle.", ticker)
+            continue
+
+        stop_leg = cur_limit = None
+        for oo in live_sells:
+            if oo.stop_price is not None:
+                if stop_leg is None or float(oo.stop_price) > float(stop_leg.stop_price):
+                    stop_leg = oo
+            elif oo.limit_price is not None:
+                cur_limit = float(oo.limit_price)
+        cur_stop = float(stop_leg.stop_price) if stop_leg is not None else None
+
+        desired = None
+        reason = ""
+        if hwm >= entry * (1 + TRAIL_ARM_R * stop_pct):
+            trail = max(entry, hwm * (1 - stop_pct))
+            if trail < current:
+                desired = trail
+                reason = ("breakeven" if trail == entry
+                          else f"{stop_pct * 100:.1f}% below HWM ${hwm:.2f} ({stop_basis})")
+            else:
+                logger.info(
+                    "Trailing pass: %s already fell through the would-be trail "
+                    "($%.2f >= price $%.2f) — existing stop %s stays in force.",
+                    ticker, trail, current,
+                    f"${cur_stop:.2f}" if cur_stop else "None")
+        if cur_stop is None:
+            # No stop at the broker (legs canceled/expired?) — restore protection at
+            # minimum 'a bounded-ATR stop below here', or the trail level if higher.
+            desired = max(desired or 0.0, current * (1 - stop_pct))
+            reason = reason or f"restored missing protection ({stop_basis})"
+
+        if desired is None:
+            continue
+        desired = round(desired, 2)
+        if cur_stop is not None and desired <= cur_stop + current * TRAIL_MIN_IMPROVEMENT_PCT:
+            continue  # not a meaningful move up — skip the replace churn
+
+        if stop_leg is not None:
+            # Ratchet in place: replace the stop leg's price. The OCO linkage and the
+            # take-profit leg are untouched, so there is no unprotected window — the
+            # replace either succeeds or leaves the original stop in force.
+            try:
+                upd = alpaca_trading_client.replace_order_by_id(
+                    stop_leg.id, ReplaceOrderRequest(stop_price=desired))
+                moved += 1
+                logger.info(
+                    "Trailing pass: %s stop $%.2f -> $%.2f (%s; entry $%.2f, HWM $%.2f, "
+                    "price $%.2f, order %s).",
+                    ticker, cur_stop, desired, reason, entry, hwm, current, upd.id)
+            except APIError as e:
+                logger.error(
+                    "Trailing pass: replace failed for %s stop leg ($%.2f -> $%.2f): %s "
+                    "— original stop still in force.", ticker, cur_stop, desired, e.message)
+            continue
+
+        # No live stop protects the position. Stray sell orders (e.g. a lone take-profit)
+        # reserve the shares and must be canceled before an OCO can be armed — a brief
+        # unprotected window if this run dies in between; the next pass heals it.
+        if live_sells and not _cancel_open_orders(ticker):
+            logger.error("Trailing pass: could not release stray sell orders for %s — skipping.",
+                         ticker)
+            continue
+        try:
+            p2 = alpaca_trading_client.get_open_position(ticker)
+            sellable = int(float(p2.qty_available if p2.qty_available is not None else p2.qty))
+        except APIError:
+            sellable = qty
+        if sellable <= 0:
+            logger.warning("Trailing pass: no sellable shares for %s — skipping.", ticker)
+            continue
+
+        limit_price = cur_limit or round(max(entry, current) * (1 + TAKE_PROFIT_BRACKET_PCT), 2)
+        order = _submit_oco_exit(ticker, sellable, desired, limit_price)
+        if order is None:
+            logger.critical("Trailing pass: %s has NO exit orders — manual attention needed.",
+                            ticker)
+            continue
+
+        moved += 1
+        logger.info(
+            "Trailing pass: %s stop None -> $%.2f (%s; entry $%.2f, HWM $%.2f, price $%.2f, "
+            "take-profit $%.2f, order %s).",
+            ticker, desired, reason, entry, hwm, current, limit_price, order.id)
+
+    logger.info("Trailing pass complete: %d position(s) moved/restored.", moved)
+    return moved
 
 
 # --- Risk-based Position Sizing Tool (entry side) ---
@@ -1292,12 +1541,316 @@ def reconcile_broker_exits(lookback_days: int = RECONCILE_LOOKBACK_DAYS) -> int:
     return reconciled
 
 
+# --- Deterministic Decision Path ---
+# The analysts' LLMs supply three judgments (fundamental score, news sentiment,
+# critical risk). Everything after that — conviction math, the BUY/SELL/HOLD mapping,
+# sizing, the order itself, and journaling — runs here in plain Python, in one call,
+# so an LLM can no longer mis-add a score, invent a quantity, or execute a trade and
+# then fail to journal it. The math lives in decision.py (pure, backtestable); this
+# section wires it to live account data.
+
+def _size_buy(ticker: str, conviction: float, price: float) -> dict:
+    """ATR risk-based BUY size (thin seam over the sizing tool, patched in tests)."""
+    return calculate_position_size.entrypoint(ticker, conviction=conviction, price=price)
+
+
+def _risk_snapshot() -> dict:
+    """Portfolio risk snapshot (thin seam over the risk tool, patched in tests)."""
+    return get_portfolio_risk_assessment.entrypoint()
+
+
+_EXECUTION_KEYS = ("execution_status", "order_id", "status", "filled_qty",
+                   "filled_price", "execution_note")
+
+
+def _parse_execution_result(result: str) -> dict:
+    """Parse execute_trade's 'key: value | key: value' string into a dict.
+
+    A segment that doesn't start with a known key (e.g. a broker error message that
+    itself contains ' | ') is treated as a continuation of the previous value.
+    """
+    parsed: dict = {}
+    last_key = None
+    for part in result.split(" | "):
+        key, sep, value = part.partition(": ")
+        if sep and key.strip() in _EXECUTION_KEYS:
+            last_key = key.strip()
+            parsed[last_key] = value.strip()
+        elif last_key:
+            parsed[last_key] += " | " + part
+    parsed.setdefault("execution_status", "failed")
+    parsed.setdefault("execution_note", result)
+    return parsed
+
+
+def _run_execute(ticker: str, action: str, quantity: int) -> dict:
+    """Submit the order through execute_trade (all safeguards) → parsed result dict."""
+    return _parse_execution_result(execute_trade.entrypoint(ticker, action, quantity))
+
+
+def _to_float(value) -> Optional[float]:
+    """float(value), or None for '', 'pending', None, and anything non-numeric."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@tool(show_result=True)
+def decide_and_execute(
+    ticker: str,
+    fundamental_score: Optional[int],
+    news_sentiment: str,
+    critical_risk: bool,
+    fundamental_key_metric: Optional[str] = None,
+    news_summary: Optional[str] = None,
+    critical_risk_detail: Optional[str] = None,
+) -> dict:
+    """
+    REQUIRED FINAL STEP for every trade-analysis request. Call this exactly ONCE after
+    all three analyst reports are in. Pass the analysts' findings; this tool then
+    computes the conviction score, chooses BUY / SELL / HOLD, sizes the position,
+    executes the trade (with every safeguard), and writes the trade journal.
+
+    Do NOT compute a conviction score, pick an action, or choose a quantity yourself —
+    report what this tool returns.
+
+    Args:
+        ticker (str): The stock symbol (e.g., 'AAPL').
+        fundamental_score (int): The Fundamental Analyst's score, an integer 1–10.
+            Pass 0 ONLY if the analyst could not produce a score.
+        news_sentiment (str): The Market News Analyst's SENTIMENT — exactly one of
+            'Positive', 'Mixed', 'Neutral', 'Negative'.
+        critical_risk (bool): True if the Market News Analyst reported CRITICAL_RISK: YES.
+        fundamental_key_metric (str): The key metric driving the fundamental score.
+        news_summary (str): The Market News Analyst's NEWS_SUMMARY.
+        critical_risk_detail (str): The CRITICAL_RISK_DETAIL text when critical_risk is True.
+    Returns:
+        dict: The decision and its outcome — action, quantity, conviction and its
+              breakdown, execution_status, order_id, filled_qty, filled_price,
+              execution_note, risk_flags, and the journaled thesis. If 'error' is
+              present, nothing was traded or journaled: fix the argument and call again.
+    """
+    ticker = (ticker or "").upper().strip()
+    if not ticker:
+        return {"error": "ticker is required."}
+    try:
+        sentiment = normalize_sentiment(news_sentiment)
+    except ValueError as e:
+        return {"error": str(e)}
+    if fundamental_score is not None:
+        try:
+            fundamental_score = int(fundamental_score)
+        except (TypeError, ValueError):
+            return {"error": f"fundamental_score must be an integer 1-10 — got {fundamental_score!r}"}
+        if fundamental_score == 0:
+            # 0 is the "analyst produced no score" sentinel (the tool schema types this
+            # argument as a required number, so the model can't reliably send null).
+            fundamental_score = None
+        elif not 1 <= fundamental_score <= 10:
+            return {"error": f"fundamental_score must be an integer 1-10 — got {fundamental_score}"}
+    critical_risk = bool(critical_risk)
+
+    # --- Inputs gathered by code, not the LLM ---
+    try:
+        tech = latest_technicals(ticker)
+    except Exception as e:
+        logger.error("Technical indicators unavailable for %s: %s", ticker, e)
+        tech = None
+
+    held_qty = None
+    try:
+        held_qty = {
+            p.symbol: float(p.qty) for p in alpaca_trading_client.get_all_positions()
+        }.get(ticker, 0.0)
+    except Exception as e:
+        logger.error("Could not fetch positions for %s decision: %s", ticker, e)
+    held = bool(held_qty and held_qty > 0)
+
+    risk = _risk_snapshot()
+    risk_flags = [f for f in risk.get("risk_flags", []) if not f.startswith("NO RISK FLAGS")]
+
+    # --- Conviction + action ---
+    conviction = None
+    if tech is not None and fundamental_score is not None:
+        try:
+            conviction = compute_conviction(
+                bullish_votes=tech.bullish_votes,
+                signal_confidence=tech.signal_confidence,
+                fundamental_score=fundamental_score,
+                news_sentiment=sentiment,
+                reversal_alert=tech.reversal_alert,
+                rsi_divergence=tech.rsi_divergence,
+                macd_divergence=tech.macd_divergence,
+                obv_divergence=tech.obv_divergence,
+            )
+        except ValueError as e:
+            # Malformed technical data must not become a trade — falls through to HOLD.
+            logger.error("Conviction could not be scored for %s: %s", ticker, e)
+    score = conviction.score if conviction else None
+
+    if held_qty is None:
+        # Without knowing what we hold, neither the add-hysteresis nor a SELL is safe.
+        action, reason = "HOLD", "account positions unavailable — no action taken"
+    else:
+        action, reason = decide_action(score, held, critical_risk)
+
+    # --- Size ---
+    quantity = 0
+    sizing_note = ""
+    if action == "BUY":
+        sizing = _size_buy(ticker, score, tech.price)
+        quantity = int(sizing.get("shares") or 0)
+        sizing_note = sizing.get("note", "")
+        multiplier, cuts = risk_size_multiplier(ticker, sizing.get("sector"), risk)
+        if cuts and quantity > 0:
+            reduced = int(quantity * multiplier)
+            sizing_note += (
+                f" Risk-flag cut ×{multiplier:g} ({'; '.join(cuts)}): "
+                f"{quantity} -> {reduced} shares."
+            )
+            quantity = reduced
+        if quantity <= 0:
+            action, reason = "HOLD", f"{reason}, but sizing returned 0 shares"
+    elif action == "SELL":
+        quantity = sell_quantity(held_qty)
+        sizing_note = (
+            f"Selling {quantity} of {held_qty:g} held shares "
+            f"({SELL_FRACTION * 100:.0f}% trim)."
+        )
+        if quantity <= 0:
+            action, reason = "HOLD", f"{reason}, but less than one whole share is held"
+
+    # --- Execute ---
+    if action in ("BUY", "SELL"):
+        execution = _run_execute(ticker, action, quantity)
+    else:
+        execution = {"execution_status": "hold", "execution_note": ""}
+    status = execution.get("execution_status", "failed")
+    order_id = execution.get("order_id", "")
+    filled_price = _to_float(execution.get("filled_price"))
+    filled_qty = _to_float(execution.get("filled_qty"))
+    # execute_trade may trim the quantity (sector cap, held-share cap), so journal
+    # what actually filled when the broker has told us.
+    journal_qty = int(filled_qty) if status == "executed" and filled_qty else quantity
+
+    # --- Thesis (assembled from the computed values) ---
+    parts = []
+    if critical_risk:
+        parts.append(f"CRITICAL RISK: {critical_risk_detail or 'flagged by the Market News Analyst'}.")
+    if conviction:
+        parts.append(f"{conviction.formula()} -> {action} ({reason}).")
+    else:
+        parts.append(f"Conviction not scored -> {action} ({reason}).")
+    if tech is not None:
+        parts.append(
+            f"Technical: {tech.overall_signal}, {tech.bullish_votes} of 8 bullish, "
+            f"confidence {tech.signal_confidence} (ADX {tech.adx_value:.1f}), "
+            f"price ${tech.price:.2f}"
+            + ("; BB squeeze — breakout alert." if tech.bb_squeeze else ".")
+        )
+        if tech.reversal_alert == "None":
+            parts.append("No reversal signals — trend intact.")
+        else:
+            parts.append(f"{tech.reversal_alert}: {tech.reversal_factors}.")
+    else:
+        parts.append("Technical indicators unavailable.")
+    if fundamental_score is not None:
+        parts.append(
+            f"Fundamental score {fundamental_score}/10"
+            + (f" — {fundamental_key_metric.rstrip('. ')}." if fundamental_key_metric else ".")
+        )
+    else:
+        parts.append("Fundamental score unavailable.")
+    parts.append(f"News {sentiment}" + (f" — {news_summary}" if news_summary else "."))
+    if held_qty is None:
+        parts.append("Position: unknown (positions unavailable).")
+    elif held:
+        parts.append(f"Position: holding {held_qty:g} shares.")
+    else:
+        parts.append("Position: not held.")
+    if sizing_note:
+        parts.append(f"Sizing: {sizing_note}")
+    if status == "hold":
+        parts.append("Execution: none (HOLD).")
+    else:
+        parts.append(
+            f"Execution: {status}"
+            + (f" — order {order_id}" if order_id else "")
+            + (f", filled {journal_qty} @ ${filled_price:.2f}" if filled_price else "")
+            + f". {execution.get('execution_note', '')}"
+        )
+    if risk_flags:
+        parts.append("Portfolio risk flags: " + "; ".join(risk_flags) + ".")
+    else:
+        parts.append("No portfolio risk flags.")
+    thesis = " ".join(p.strip() for p in parts if p)
+
+    # --- Journal (same call as the decision, so an executed trade is always recorded) ---
+    save_recommendation.entrypoint(
+        ticker=ticker,
+        action=action,
+        quantity=journal_qty,
+        thesis=thesis,
+        in_portfolio=held,
+        execution_status=status,
+        order_id=order_id,
+        filled_price="" if filled_price is None else str(filled_price),
+        execution_note=execution.get("execution_note", ""),
+    )
+    log_trade_signals.entrypoint(
+        ticker=ticker,
+        conviction_score=score,
+        overall_signal=tech.overall_signal if tech else None,
+        signal_confidence=tech.signal_confidence if tech else None,
+        rsi_value=tech.rsi_value if tech else None,
+        rsi_signal=tech.rsi_signal if tech else None,
+        momentum_pct=tech.momentum_pct if tech else None,
+        macd_crossover=tech.macd_crossover if tech else None,
+        adx_value=tech.adx_value if tech else None,
+        bb_squeeze=tech.bb_squeeze if tech else None,
+        reversal_alert=tech.reversal_alert if tech else None,
+        technical_price=tech.price if tech else None,
+        fundamental_score=fundamental_score,
+        fundamental_key_metric=fundamental_key_metric or None,
+        news_sentiment=sentiment,
+        critical_risk=critical_risk,
+        news_summary=news_summary or None,
+    )
+
+    logger.info(
+        "Decision for %s: %s %d (conviction %s, status %s) — %s",
+        ticker, action, journal_qty, score if score is not None else "n/a", status, reason,
+    )
+
+    return {
+        "ticker": ticker,
+        "action": action,
+        "quantity": journal_qty,
+        "reason": reason,
+        "conviction": score,
+        "conviction_breakdown": conviction.formula() if conviction else None,
+        "held_before": held_qty,
+        "execution_status": status,
+        "order_id": order_id,
+        "filled_qty": filled_qty,
+        "filled_price": filled_price,
+        "execution_note": execution.get("execution_note", ""),
+        "sizing_note": sizing_note,
+        "risk_flags": risk_flags,
+        "thesis": thesis,
+    }
+
+
 # --- The Team ---
 trading_team = Team(
     name="Portfolio Management Team",
     role="Chief Investment Team responsible for making informed trading decisions based on the combined insights of technical and fundamental analysis.",
     members=[fundamental_analyst_agent, technical_analyst_agent, market_news_analyst_agent],
-    tools=[save_recommendation, get_account_balance, get_portfolio_positions, get_portfolio_risk_assessment, calculate_position_size, execute_trade, log_trade_signals],
+    # The team gets read-only account tools plus the single decision entry point.
+    # execute_trade / calculate_position_size / save_recommendation / log_trade_signals
+    # are deliberately NOT exposed: decide_and_execute calls them in code.
+    tools=[get_account_balance, get_portfolio_positions, get_portfolio_risk_assessment, decide_and_execute],
     model=OpenAIChat(id="gpt-4.1", temperature=0.3, api_key=OPENAI_API_KEY),
     add_member_tools_to_context=True,
     add_datetime_to_context=True,
@@ -1352,10 +1905,13 @@ def run_watchlist():
         watchlist = list(WATCHLIST)
 
     # Exits are handled broker-side: every BUY ships with an OCO stop-loss/take-profit
-    # bracket, so held positions are protected 24/7 without a software exit pass here.
-    # First sync any bracket legs that filled while we were offline into the journal.
+    # bracket, so held positions are protected 24/7 between runs. First sync any bracket
+    # legs that filled while we were offline into the journal, then ratchet stops up on
+    # winners (reconcile first, so already-exited positions aren't trailed).
     logger.info("Reconciling broker-side exit fills into the journal ...")
     reconcile_broker_exits()
+    logger.info("Ratcheting trailing stops on open positions ...")
+    manage_trailing_stops()
 
     # Drop tickers already bought within the add cooldown BEFORE any analyst LLM
     # runs — execute_trade would reject the BUY anyway, so analyzing them is pure cost.
@@ -1408,5 +1964,9 @@ if __name__ == "__main__":
         # Sync broker-side bracket exit fills into the journal — no new-entry analysis.
         n = reconcile_broker_exits()
         print(f"Reconciled {n} broker exit(s) into the trade journal.")
+    elif len(sys.argv) > 1 and sys.argv[1] == "trail":
+        # Ratchet broker-side stops up on winning positions — no new-entry analysis.
+        n = manage_trailing_stops()
+        print(f"Trailing pass complete — {n} position(s) had protection moved or restored.")
     else:
         run_watchlist()

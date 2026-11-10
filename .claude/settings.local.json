@@ -13,7 +13,19 @@
       "Bash(python -c ' *)",
       "Bash(./venv_agent/Scripts/python.exe -m py_compile pm_agent.py tests/test_pm_tools.py)",
       "Bash(./venv_agent/Scripts/python.exe -m pytest tests/ -q)",
-      "Bash(./venv_agent/Scripts/python.exe -)"
+      "Bash(./venv_agent/Scripts/python.exe -)",
+      "PowerShell(python trade_journal.py signals)",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" trade_journal.py signals)",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" trade_journal.py positions)",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" \"C:\\\\Users\\\\chamu\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-chamu-Agent-Project\\\\bf321747-920c-460d-94ba-3dfde6710054\\\\scratchpad\\\\journal_dump.py\")",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" \"C:\\\\Users\\\\chamu\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-chamu-Agent-Project\\\\bf321747-920c-460d-94ba-3dfde6710054\\\\scratchpad\\\\trade_analysis.py\")",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" -c \"import ast; ast.parse\\(open\\(r'C:\\\\Users\\\\chamu\\\\Agent Project\\\\pm_agent.py',encoding='utf-8'\\).read\\(\\)\\); print\\('pm_agent.py parses OK'\\)\")",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" \"C:\\\\Users\\\\chamu\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-chamu-Agent-Project\\\\bf321747-920c-460d-94ba-3dfde6710054\\\\scratchpad\\\\test_stop.py\")",
+      "PowerShell(git -C \"C:\\\\Users\\\\chamu\\\\Agent Project\" status --short)",
+      "PowerShell(git -C \"C:\\\\Users\\\\chamu\\\\Agent Project\" diff --stat)",
+      "PowerShell(git -C \"C:\\\\Users\\\\chamu\\\\Agent Project\" add pm_agent.py trade_journal.py CLAUDE.md)",
+      "PowerShell(git -C \"C:\\\\Users\\\\chamu\\\\Agent Project\" push)",
+      "PowerShell(& \"venv_agent\\\\Scripts\\\\python.exe\" pm_agent.py trail)"
     ]
   }
 }

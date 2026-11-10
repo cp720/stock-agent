@@ -11,6 +11,7 @@ pm_agent.py          ← Entry point; orchestrates the Team + executes trades
 ├── fundamental_analyst.py   ← Fundamental Analyst Agent (yFinance)
 ├── technical_analyst.py     ← Technical Analyst Agent (Alpaca + pandas-ta)
 └── market_news_analyst.py   ← Market News Analyst Agent (DuckDuckGo)
+decision.py          ← Deterministic decision math: conviction score, BUY/SELL/HOLD mapping, risk-flag size cuts (pure — no LLM, no broker calls)
 screener.py          ← Dynamic watchlist generator (Alpaca ScreenerClient + yFinance)
 trade_journal.py     ← Trade journal: Peewee models, P&L reporting, CLI
 config.py            ← Loads all API keys from .env
@@ -19,7 +20,7 @@ watchlist.py         ← Static fallback watchlist (used if screener returns 0 r
 
 ### Agent Team (Agno framework)
 - **Portfolio Management Team** (`pm_agent.py`) — `agno.team.Team`, model: `gpt-4.1`
-  - Coordinates sub-agents, checks account/portfolio, applies risk math, executes trades via Alpaca
+  - Coordinates the sub-agents and hands their judgments to the `decide_and_execute` tool. The LLM does **not** score, size, or execute — that is all Python (see [LLM vs. Code Boundary](#llm-vs-code-boundary))
 - **Fundamental Analyst** (`fundamental_analyst.py`) — `agno.agent.Agent`, model: `gpt-4.1`
   - Uses `YFinanceTools` for valuation ratios, earnings, news, analyst consensus; outputs score 1–10
 - **Technical Analyst** (`technical_analyst.py`) — `agno.agent.Agent`, model: `gpt-4.1`
@@ -56,6 +57,10 @@ source venv_agent/bin/activate   # or venv_agent
 
 # Run full team analysis (screener runs automatically)
 python pm_agent.py
+
+# Sync broker-side exit fills into the journal / ratchet trailing stops (no analysis)
+python pm_agent.py reconcile
+python pm_agent.py trail
 
 # Test the dynamic screener standalone
 python screener.py
@@ -105,7 +110,7 @@ Sector/industry membership comes from yFinance `.get_info()` and is cached perma
 
 ## Trade Execution
 
-After the PM agent decides BUY/SELL/HOLD, it executes trades via `execute_trade()` in `pm_agent.py` using Alpaca's paper trading API. Built-in safeguards:
+Once `decide_and_execute()` has chosen BUY/SELL/HOLD in code, it submits the order through `execute_trade()` in `pm_agent.py` using Alpaca's paper trading API. `execute_trade` is no longer exposed to the LLM as a tool. Built-in safeguards:
 
 - **Market hours check** — orders only submitted when market is open
 - **No short selling** — SELL orders skipped if position not held
@@ -113,15 +118,33 @@ After the PM agent decides BUY/SELL/HOLD, it executes trades via `execute_trade(
 - **Same-ticker add cooldown** — no second BUY of a ticker within `ADD_COOLDOWN_DAYS` (1 ET trading day, counted from ET midnight). Signals come from daily bars, so intraday re-runs would otherwise re-buy the same names on the same information (including re-entering a position that just stopped out). Enforced twice: `run_watchlist()` drops these tickers via `_filter_recent_buys()` **before any analyst LLM runs** (saves the full analysis cost), and `execute_trade()` blocks the order as a backstop (also covers `run_single()`). Checked against Alpaca's filled BUY orders, not the journal. Accepted trade-off: a position bought this morning gets no afternoon SELL/CRITICAL_RISK re-evaluation — its broker-side bracket still protects it.
 - **Max position size** — no single position > 15% of total equity (`MAX_POSITION_PCT`)
 - **Daily trade limit** — max 10 trades per day (`MAX_DAILY_TRADES`)
-- **Protective bracket on every BUY** — each BUY is submitted as an Alpaca **bracket order**: a market entry plus two OCO exit legs that live broker-side (see [Exit Management](#exit-management))
+- **Protective bracket on every BUY** — each BUY is submitted as an Alpaca **bracket order**: a market entry plus two OCO exit legs that live broker-side; the stop is then ratcheted up on winners by the trailing pass (see [Exit Management](#exit-management))
 - **Fill polling** — after submitting, `execute_trade` polls the order (~12s) for the actual fill price instead of returning `pending`, so the journal records real entry/exit prices (required for `open_positions` lifecycle and exit reconciliation)
 - **SELLs cancel bracket legs first** — a position's shares are reserved by its open bracket exit legs, so `execute_trade` cancels the ticker's open orders (OCO: canceling one leg cancels its sibling) before submitting a SELL. After a **partial** SELL, it re-arms an OCO stop-loss/take-profit on the remaining shares, priced off the latest trade (`_rearm_exit_bracket`)
 
-The PM agent flow: Phase 0 (classify) → Phase 1 (investigate) → Phase 2 (account check + risk assessment) → Phase 3 (conviction scoring + risk-sizing) → **Phase 4 (execute)** → Phase 5 (save recommendation) → Phase 6 (journal).
+The PM agent flow: Phase 0 (classify) → Phase 1 (investigate — three analyst reports) → **Phase 2 (one `decide_and_execute` call)** → Phase 3 (report the tool's result).
 
-### Conviction Score (Phase 3)
+### LLM vs. Code Boundary
 
-Phase 3 no longer uses rigid pass/fail gates. It computes a single **conviction score (0–100)** that blends every signal, then maps it to an action:
+LLMs are kept off the decision and execution path. The models supply only three judgments; everything downstream is deterministic Python, so the same inputs always produce the same trade:
+
+| Supplied by the LLM (arguments to `decide_and_execute`) | Computed in code |
+|---|---|
+| `fundamental_score` (1–10; `0` = analyst produced no score) | Technical indicators + the 8-vote tally (`technical_analyst.latest_technicals`) |
+| `news_sentiment` (Positive / Mixed / Neutral / Negative) | Conviction score and BUY/SELL/HOLD mapping (`decision.py`) |
+| `critical_risk` (bool) + free-text key metric / news summary | Held-position lookup, ATR sizing, risk-flag size cuts |
+| | Order submission (`execute_trade`), thesis text, journal + signal snapshot |
+
+`decide_and_execute()` in `pm_agent.py` does all of this in **one call**, so a trade can't be executed and then left un-journaled, and the model can't mis-add a score or invent a quantity. The team's tool list is the three read-only account tools plus `decide_and_execute`; `execute_trade`, `calculate_position_size`, `save_recommendation` and `log_trade_signals` are called by code only.
+
+- **Same numbers the analyst saw** — `get_technical_indicators` caches its latest result per symbol (15 min); `latest_technicals()` reuses it so the conviction score is computed from the exact read the Technical Analyst reported, not a second fetch of a moving intraday bar.
+- **Fails closed** — invalid arguments return an `error` (nothing traded or journaled). Missing technicals, a missing fundamental score, or unavailable positions can only produce HOLD; the one exception is a `CRITICAL_RISK` SELL of a known held position, which needs no score.
+- **To change scoring weights or thresholds, edit `decision.py`** — not the prompt. `instructions/pm_instructions.py` no longer contains any math.
+- `decision.py` has no Alpaca/Agno imports, so a backtest can call `compute_conviction` / `decide_action` directly.
+
+### Conviction Score
+
+There are no rigid pass/fail gates. `decision.compute_conviction()` blends every signal into a single **conviction score (0–100)**, and `decision.decide_action()` maps it to an action:
 
 ```
 conviction = technical (0–45, votes/8 × 45 × ADX-confidence multiplier)
@@ -134,12 +157,14 @@ conviction = technical (0–45, votes/8 × 45 × ADX-confidence multiplier)
 - **≤ 28 → SELL** (held positions only — no shorting)
 - **29–61 → HOLD**
 - Hysteresis: adding to a held position requires conviction ≥ 70. `CRITICAL_RISK: YES` still hard-overrides to SELL.
+- Penalties stack independently: bearish reversal alert −12, double (RSI + MACD) bearish divergence −6, OBV bearish divergence −4.
+- Agent SELLs trim 50% of the position (minimum one share); the bracket keeps protecting the rest.
 
 The score is persisted to `signal_snapshots.conviction_score`. Use `python trade_journal.py signals` to see win rate by conviction band and recalibrate the 62/28 thresholds from realized P&L.
 
 ### Position Sizing (ATR risk-based)
 
-For BUY actions, Phase 3 calls the `calculate_position_size` tool rather than a fixed equity percentage. It sizes the position so that if the position's **ATR stop is hit, the loss equals a conviction-scaled fraction of equity**:
+For BUY actions, `decide_and_execute` calls `calculate_position_size` rather than using a fixed equity percentage. It sizes the position so that if the position's **ATR stop is hit, the loss equals a conviction-scaled fraction of equity**:
 
 ```
 risk_pct       = 0.5% at conviction 62 → 1.5% at conviction 100   (RISK_PER_TRADE_MIN/MAX)
@@ -159,13 +184,30 @@ Exits are handled **broker-side**. Every BUY is submitted as an Alpaca **bracket
 - **Stop-loss leg** — a **volatility-adjusted** distance below the entry reference price: the same bounded ATR stop the position was sized for (`_entry_stop_pct` → `2.5 × ATR`, clamped to 5–15% of price; falls back to `STOP_LOSS_PCT` 8% when ATR is unavailable). High-momentum movers whose normal daily range exceeds 5% get a wider stop instead of being shaken out on ordinary noise; quiet names get a tighter one.
 - **Take-profit leg** — `TAKE_PROFIT_BRACKET_PCT` (30%) above the entry reference price
 
-Whichever leg fills first cancels the other. Because the legs are submitted with `TimeInForce.GTC` and live at the broker, **positions are protected 24/7 even when this program is not running** — there is no software exit pass to schedule. Since a market entry's fill price is unknown at submission, the leg prices are derived from the latest IEX trade price (`_latest_price()`), so expect a few cents of slippage versus the exact ATR-stop / +30% targets.
+Whichever leg fills first cancels the other. Because the legs are submitted with `TimeInForce.GTC` and live at the broker, **positions are protected 24/7 even when this program is not running**. Since a market entry's fill price is unknown at submission, the leg prices are derived from the latest IEX trade price (`_latest_price()`), so expect a few cents of slippage versus the exact ATR-stop / +30% targets.
 
 **Consequences of the broker-side model:**
 
 - There is no `manage_exits()` and no `python pm_agent.py exits` command anymore.
-- The stop-loss is **ATR-adaptive** (set once at entry to the bounded ATR distance) but **not trailing** — it does not ratchet up as the position gains. The take-profit is a fixed +30%.
 - When a bracket leg fills at Alpaca, this program isn't notified live, so the exit is journaled **after the fact** by reconciliation (see below), not at fill time.
+
+### Trailing Stop Ratchet
+
+The entry bracket's stop never moves on its own, so a position that runs up and reverses would round-trip back to a full -1R loss (5 of the first 6 closed trades died at the entry stop; the 1 winner ran to the +30% take-profit). `manage_trailing_stops()` in `pm_agent.py` converts those round-trips into breakeven-or-better exits. It runs automatically at the start of every `run_watchlist()` scan (after reconciliation), and standalone via:
+
+```bash
+python pm_agent.py trail
+```
+
+Per open position:
+
+1. **High-water mark** — the highest daily high since the oldest open lot's entry date, persisted in `open_positions.high_water_mark` so the trail survives between runs. Without a journal lot (journaling gap) it degrades to the highest directly observed price.
+2. **Arm at +1R** — once the HWM is ≥ `TRAIL_ARM_R` (1.0) stop-distances above entry, the stop ratchets to `max(entry, HWM − stop-distance)` — breakeven first, then a bounded-ATR-width trail below the high (same `_entry_stop_pct` distance used at entry).
+3. **Up only, replaced in place** — stops never move down; moves smaller than `TRAIL_MIN_IMPROVEMENT_PCT` (0.25% of price) are skipped to avoid churn. The move uses Alpaca's **replace-order** endpoint on the stop leg itself, so the OCO linkage and take-profit leg are untouched and there is **no unprotected window** — the replace either succeeds or leaves the original stop in force.
+4. **Never force-sells** — if price already fell back through the would-be trail level between runs, the existing stop stays in force rather than being jammed against the market. Mechanical code here never initiates a market SELL.
+5. **Restores missing protection** — a position found with no live stop gets an OCO bracket armed at a bounded-ATR stop below the current price (any stray sell order reserving the shares, e.g. a lone take-profit, is canceled first — the one path with a brief unprotected window, healed by the next pass).
+
+Two Alpaca API gotchas baked into the implementation: a bracket/OCO **stop sibling sits in `HELD` status** and does not appear in a `QueryOrderStatus.OPEN` listing (only the take-profit limit does), so leg detection fetches `ALL` orders and filters live statuses client-side; and **after-hours cancels can hang in `pending_cancel`**, so tickers with unsettled cancels/replaces are skipped until they settle rather than acted on blind. Known trade-off: ratcheting only happens when the program runs — a spike-and-reverse between scans exits at the last-set stop.
 
 ### Exit Reconciliation
 
@@ -180,7 +222,7 @@ python pm_agent.py reconcile
 
 ## Portfolio Risk Assessment
 
-The PM agent calls `get_portfolio_risk_assessment()` in Phase 2 to get a comprehensive portfolio snapshot before making trade decisions. Returns five sections:
+`decide_and_execute` calls `get_portfolio_risk_assessment()` for a comprehensive portfolio snapshot on every decision (the tool is also available to the team for portfolio questions). Returns five sections:
 
 - **Exposure Summary** — total equity, cash, invested amount, cash/invested percentages, number of positions
 - **Per-Position Detail** — for each holding: market value, cost basis, unrealized P&L ($ and %), portfolio weight %, intraday P&L
@@ -195,11 +237,18 @@ The PM agent calls `get_portfolio_risk_assessment()` in Phase 2 to get a compreh
   - `INTRADAY LOSS` — portfolio down > 1% today
   - `UNREALIZED LOSS` — total unrealized P&L ≤ -5%
 
-Risk flags are **advisory only** — they inform the PM agent's sizing and decision logic in Phase 3 but do not hard-block any action.
+Risk flags are **advisory only** — they never hard-block an action, but four of them shrink BUY sizes deterministically (`decision.risk_size_multiplier`). Each condition that fires halves the share count, and they stack:
+
+- `HIGH CONCENTRATION` in the ticker being bought
+- `SECTOR CONCENTRATION` in that ticker's sector
+- `HEAVY EXPOSURE` or `LOW CASH` (counted once together)
+- `PORTFOLIO DRAWDOWN` of 10% or worse from peak
+
+A BUY whose size is cut to zero shares becomes a HOLD. `INTRADAY LOSS` and `UNREALIZED LOSS` are reported in the thesis but do not change size.
 
 ## Trade Journal / P&L Tracker
 
-Every decision (BUY, SELL, HOLD, skipped, failed) is automatically logged to a SQLite database at `data/trade_journal.db` using Peewee ORM. Signal attribution data (all technical indicators, fundamental score, news sentiment) is captured via the `log_trade_signals` tool in Phase 6.
+Every decision (BUY, SELL, HOLD, skipped, failed) is automatically logged to a SQLite database at `data/trade_journal.db` using Peewee ORM. Signal attribution data (all technical indicators, fundamental score, news sentiment) is written by `decide_and_execute` in the same call as the decision (via `save_recommendation` + `log_trade_signals`, which are plain code paths now, not LLM tools). The journaled thesis is assembled in code from the computed values.
 
 **CLI reporting:**
 ```bash

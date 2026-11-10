@@ -37,7 +37,7 @@ The **Portfolio Management Team** (`pm_agent.py`) is an [Agno](https://github.co
 | **Fundamental Analyst** | yFinance (valuation ratios, earnings, analyst consensus) | Fundamental score 1–10 |
 | **Market News Analyst** | Custom toolkit (`news_tools.py`): yFinance company news + Google News RSS — no extra API key | News sentiment |
 
-The PM agent then runs a phased flow: classify → investigate → account & portfolio risk check → conviction scoring & sizing → execute → save recommendation → journal.
+The PM agent then hands the analysts' three judgments (fundamental score, news sentiment, critical-risk flag) to a single `decide_and_execute` call. From there everything is deterministic Python — conviction scoring (`decision.py`), sizing, execution, and journaling — so LLMs stay off the decision and execution path.
 
 ### 3. Conviction Score
 

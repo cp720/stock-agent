@@ -122,7 +122,8 @@ class OpenPosition(BaseModel):
     entry_decision = pw.ForeignKeyField(TradeDecision, backref='opened_positions',
                                         null=True, on_delete='SET NULL')
 
-    # Trailing-stop state — highest price seen since entry (updated by manage_exits)
+    # Trailing-stop state — highest daily high since entry (updated by
+    # pm_agent.manage_trailing_stops each pass; persists the trail between runs)
     high_water_mark = pw.FloatField(null=True)
 
     # Exit (populated on close)
