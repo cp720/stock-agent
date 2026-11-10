@@ -1,6 +1,6 @@
 from agno.agent import Agent
 from agno.models.openai import OpenAIChat
-from agno.tools.yfinance import YFinanceTools
+from fundamental_tools import TrackedYFinanceTools
 from config import OPENAI_API_KEY
 from instructions.fundamental_instructions import FUNDAMENTAL_INSTRUCTIONS
 
@@ -13,7 +13,9 @@ fundamental_analyst_agent = Agent(
     name="Fundamental Analyst",
     role="Expert in financial ratios, earnings reports, and market sentiment.",
     model=model,
-    tools=[YFinanceTools()],
+    # Tracked: records per ticker whether real data came back, so pm_agent can refuse
+    # a score the model wrote without data (Yahoo outage, or tools never called).
+    tools=[TrackedYFinanceTools()],
     instructions=FUNDAMENTAL_INSTRUCTIONS,
     markdown=True
 )

@@ -20,3 +20,6 @@ venv_agent/
 back_log.txt
 debug_technical.py
 nul
+
+# Claude Code dev-server preview config (machine-specific)
+.claude/launch.json

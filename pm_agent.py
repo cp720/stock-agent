@@ -24,6 +24,7 @@ from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, Order
 from alpaca.common.exceptions import APIError
 from fundamental_analyst import fundamental_analyst_agent
 from technical_analyst import technical_analyst_agent, latest_technicals
+from fundamental_tools import fundamental_data_status
 from market_news_analyst import market_news_analyst_agent
 from instructions.pm_instructions import PM_INSTRUCTIONS
 from watchlist import WATCHLIST
@@ -1618,7 +1619,9 @@ def decide_and_execute(
     Args:
         ticker (str): The stock symbol (e.g., 'AAPL').
         fundamental_score (int): The Fundamental Analyst's score, an integer 1–10.
-            Pass 0 ONLY if the analyst could not produce a score.
+            Pass 0 ONLY if the analyst could not produce a score. A score is used
+            only if the Fundamental Analyst actually retrieved data this run; the
+            result's 'fundamental_data' field says whether it did.
         news_sentiment (str): The Market News Analyst's SENTIMENT — exactly one of
             'Positive', 'Mixed', 'Neutral', 'Negative'.
         critical_risk (bool): True if the Market News Analyst reported CRITICAL_RISK: YES.
@@ -1650,6 +1653,23 @@ def decide_and_execute(
         elif not 1 <= fundamental_score <= 10:
             return {"error": f"fundamental_score must be an integer 1-10 — got {fundamental_score}"}
     critical_risk = bool(critical_risk)
+
+    # --- Fundamental evidence check ---
+    # The score is an LLM judgment worth up to 40 conviction points. Accept it only if
+    # code saw the Fundamental Analyst actually retrieve valuation/financials data for
+    # this ticker this run — otherwise it may have been written from memory (Yahoo
+    # outage, or the tools were never called). A discarded score is treated exactly like
+    # a missing one: conviction can't be scored, so the action falls to HOLD (a
+    # critical-risk SELL of a held position still goes through; it needs no score).
+    reported_fundamental_score = fundamental_score
+    fundamental_data = fundamental_data_status(ticker)
+    fundamental_discarded = fundamental_score is not None and not fundamental_data["ok"]
+    if fundamental_discarded:
+        logger.warning(
+            "Discarding fundamental score %d for %s — %s.",
+            fundamental_score, ticker, fundamental_data["note"],
+        )
+        fundamental_score = None
 
     # --- Inputs gathered by code, not the LLM ---
     try:
@@ -1760,6 +1780,11 @@ def decide_and_execute(
             f"Fundamental score {fundamental_score}/10"
             + (f" — {fundamental_key_metric.rstrip('. ')}." if fundamental_key_metric else ".")
         )
+    elif fundamental_discarded:
+        parts.append(
+            f"Fundamental score {reported_fundamental_score}/10 DISCARDED — "
+            f"{fundamental_data['note']}, so the score is not backed by data."
+        )
     else:
         parts.append("Fundamental score unavailable.")
     parts.append(f"News {sentiment}" + (f" — {news_summary}" if news_summary else "."))
@@ -1812,7 +1837,11 @@ def decide_and_execute(
         reversal_alert=tech.reversal_alert if tech else None,
         technical_price=tech.price if tech else None,
         fundamental_score=fundamental_score,
-        fundamental_key_metric=fundamental_key_metric or None,
+        fundamental_key_metric=(
+            f"DISCARDED score {reported_fundamental_score} ({fundamental_data['note']})"
+            + (f": {fundamental_key_metric}" if fundamental_key_metric else "")
+            if fundamental_discarded else (fundamental_key_metric or None)
+        ),
         news_sentiment=sentiment,
         critical_risk=critical_risk,
         news_summary=news_summary or None,
@@ -1830,6 +1859,8 @@ def decide_and_execute(
         "reason": reason,
         "conviction": score,
         "conviction_breakdown": conviction.formula() if conviction else None,
+        "fundamental_score_used": fundamental_score,
+        "fundamental_data": fundamental_data["note"],
         "held_before": held_qty,
         "execution_status": status,
         "order_id": order_id,

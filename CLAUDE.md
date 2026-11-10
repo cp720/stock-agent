@@ -8,9 +8,10 @@ An AI-powered multi-agent stock trading system that analyzes equities using tech
 
 ```
 pm_agent.py          ← Entry point; orchestrates the Team + executes trades
-├── fundamental_analyst.py   ← Fundamental Analyst Agent (yFinance)
+├── fundamental_analyst.py   ← Fundamental Analyst Agent (yFinance via fundamental_tools.TrackedYFinanceTools)
 ├── technical_analyst.py     ← Technical Analyst Agent (Alpaca + pandas-ta)
 └── market_news_analyst.py   ← Market News Analyst Agent (DuckDuckGo)
+fundamental_tools.py ← YFinanceTools wrapper that records whether real fundamental data was fetched per ticker
 decision.py          ← Deterministic decision math: conviction score, BUY/SELL/HOLD mapping, risk-flag size cuts (pure — no LLM, no broker calls)
 screener.py          ← Dynamic watchlist generator (Alpaca ScreenerClient + yFinance)
 trade_journal.py     ← Trade journal: Peewee models, P&L reporting, CLI
@@ -138,6 +139,7 @@ LLMs are kept off the decision and execution path. The models supply only three 
 `decide_and_execute()` in `pm_agent.py` does all of this in **one call**, so a trade can't be executed and then left un-journaled, and the model can't mis-add a score or invent a quantity. The team's tool list is the three read-only account tools plus `decide_and_execute`; `execute_trade`, `calculate_position_size`, `save_recommendation` and `log_trade_signals` are called by code only.
 
 - **Same numbers the analyst saw** — `get_technical_indicators` caches its latest result per symbol (15 min); `latest_technicals()` reuses it so the conviction score is computed from the exact read the Technical Analyst reported, not a second fetch of a moving intraday bar.
+- **Fundamental score must be backed by data** — the Fundamental Analyst uses `TrackedYFinanceTools` (`fundamental_tools.py`), which records per ticker whether each Yahoo call returned real data. Errors, empty results, and outage "skeleton" responses (identity fields present, every number null) count as failures. `decide_and_execute` accepts the score only if `get_stock_fundamentals`, `get_company_info`, or `get_key_financial_ratios` returned real data for that ticker in the last 30 minutes. Otherwise the score is **discarded**, which is treated like a missing score (HOLD), and the thesis plus `signal_snapshots.fundamental_key_metric` record `DISCARDED score N (reason)`. This catches both a Yahoo outage and a model that never called its tools. Income statements and analyst recommendations are tracked but don't count as evidence by themselves.
 - **Fails closed** — invalid arguments return an `error` (nothing traded or journaled). Missing technicals, a missing fundamental score, or unavailable positions can only produce HOLD; the one exception is a `CRITICAL_RISK` SELL of a known held position, which needs no score.
 - **To change scoring weights or thresholds, edit `decision.py`** — not the prompt. `instructions/pm_instructions.py` no longer contains any math.
 - `decision.py` has no Alpaca/Agno imports, so a backtest can call `compute_conviction` / `decide_action` directly.

@@ -44,6 +44,15 @@ _EXECUTED_BUY = {
 }
 
 
+_DATA_OK = {"ok": True, "succeeded": ["get_stock_fundamentals"], "failed": [],
+            "note": "fundamental data retrieved (get_stock_fundamentals)"}
+_DATA_FAILED = {"ok": False, "succeeded": [], "failed": ["get_stock_fundamentals"],
+                "note": "every fundamental data call failed or came back empty "
+                        "(get_stock_fundamentals)"}
+_DATA_NONE = {"ok": False, "succeeded": [], "failed": [],
+              "note": "the Fundamental Analyst made no fundamental data calls for this ticker"}
+
+
 @pytest.fixture
 def run(in_memory_db):
     """Call decide_and_execute with every external seam patched.
@@ -52,7 +61,7 @@ def run(in_memory_db):
     """
     def _run(
         tech=None, held=None, size=None, risk=None, execution=None,
-        tech_missing=False, positions_error=None, **kwargs,
+        tech_missing=False, positions_error=None, fundamental_data=None, **kwargs,
     ):
         client = MagicMock()
         client.get_account.return_value = make_mock_account(equity=100_000.0, cash=50_000.0)
@@ -79,6 +88,8 @@ def run(in_memory_db):
             patch("pm_agent._size_buy", mocks.size),
             patch("pm_agent._risk_snapshot", return_value=risk or _CLEAN_RISK),
             patch("pm_agent._run_execute", mocks.execute),
+            patch("pm_agent.fundamental_data_status",
+                  return_value=fundamental_data or _DATA_OK),
         ):
             return decide_and_execute.entrypoint(**args), mocks
     return _run
@@ -256,6 +267,57 @@ class TestDegradedInputs:
         result, mocks = run(ticker=" nvda ")
         assert result["ticker"] == "NVDA"
         mocks.execute.assert_called_once_with("NVDA", "BUY", 40)
+
+
+# ===========================================================================
+# Fundamental evidence check — a score with no data behind it is discarded
+# ===========================================================================
+
+class TestFundamentalEvidence:
+
+    @pytest.mark.parametrize("status", [_DATA_FAILED, _DATA_NONE])
+    def test_unbacked_score_is_discarded_and_holds(self, run, status):
+        """Score 8 + 7/8 High + Positive would be a BUY at 86.4 — without data, HOLD."""
+        result, mocks = run(fundamental_data=status)
+        assert result["action"] == "HOLD"
+        assert result["conviction"] is None
+        assert result["fundamental_score_used"] is None
+        assert result["fundamental_data"] == status["note"]
+        mocks.execute.assert_not_called()
+        mocks.size.assert_not_called()
+
+    def test_discard_is_journaled_with_the_reason(self, run):
+        run(fundamental_data=_DATA_FAILED, fundamental_key_metric="P/E 27 vs sector 22")
+        decision = TradeDecision.get()
+        assert decision.action == "HOLD"
+        assert "Fundamental score 8/10 DISCARDED" in decision.thesis
+        assert "failed or came back empty" in decision.thesis
+        snap = SignalSnapshot.get()
+        assert snap.fundamental_score is None
+        assert snap.fundamental_key_metric.startswith("DISCARDED score 8 (")
+        assert snap.fundamental_key_metric.endswith(": P/E 27 vs sector 22")
+
+    def test_backed_score_is_used(self, run):
+        result, _ = run(fundamental_data=_DATA_OK)
+        assert result["fundamental_score_used"] == 8
+        assert result["conviction"] == 86.4
+        assert "DISCARDED" not in TradeDecision.get().thesis
+
+    def test_critical_risk_sell_still_runs_without_data(self, run):
+        result, mocks = run(
+            fundamental_data=_DATA_NONE, held={"NVDA": 60}, critical_risk=True,
+            execution=dict(TestSell._EXECUTED_SELL),
+        )
+        assert result["action"] == "SELL"
+        mocks.execute.assert_called_once_with("NVDA", "SELL", 30)
+
+    def test_zero_sentinel_is_not_reported_as_discarded(self, run):
+        """The analyst said N/A and the PM passed 0 — nothing to discard."""
+        result, _ = run(fundamental_data=_DATA_FAILED, fundamental_score=0)
+        assert result["action"] == "HOLD"
+        thesis = TradeDecision.get().thesis
+        assert "Fundamental score unavailable." in thesis
+        assert "DISCARDED" not in thesis
 
 
 # ===========================================================================

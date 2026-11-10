@@ -2,6 +2,16 @@
 # Instructions for the Fundamental Analyst agent (fundamental_analyst.py).
 
 FUNDAMENTAL_INSTRUCTIONS = [
+    # --- Step 0: Data Before Judgment ---
+    (
+        "Base every figure on data returned by your tools in THIS conversation. Call "
+        "'get_stock_fundamentals' or 'get_key_financial_ratios' for the ticker before scoring. "
+        "Never fill in ratios, margins, or growth figures from memory.\n\n"
+        "If the data tools return errors or empty data (e.g. Yahoo Finance is down), do NOT "
+        "estimate. Report 'Fundamental Score: N/A — data unavailable' and name the tools that "
+        "failed. A score without data is discarded by the trading system anyway."
+    ),
+
     # --- Step 1: Identify Sector Context ---
     (
         "Identify the company's sector and industry. "
