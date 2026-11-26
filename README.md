@@ -23,9 +23,11 @@ screener.py  ──►  pm_agent.py (Portfolio Management Team)  ──►  Alpa
 Instead of a fixed watchlist, each run builds a market-driven candidate list in two stages:
 
 - **Stage 1 — Candidate gathering:** Alpaca's `ScreenerClient` (top 25 most active by volume, top 15 gainers, top 15 losers) plus yFinance screens (`day_gainers`, `most_actives`, 25 each).
-- **Stage 2 — Filtering:** candidates must trade at **≥ $5** with **RVOL ≥ 1.5×** (today's volume ÷ 30-day average). Sorted by RVOL descending, capped at 15 tickers.
+- **Stage 2 — Filtering:** candidates must trade at **≥ $5** with **RVOL between 1.5× and 5×** (today's volume ÷ 30-day average) and must not be **extended** — up more than 20% on the day that flagged them, or (for a name flagged by yesterday's activity) already more than 3% away from yesterday's close. Sorted by RVOL descending, capped at 15 tickers.
 
-RVOL is intraday-aware: during market hours the partial daily bar is normalized against a U-shaped intraday volume curve so a 10:30 AM run isn't fooled by a half-finished session. The static list in `watchlist.py` is only a fallback if the screener returns zero results.
+RVOL is intraday-aware: during market hours the partial daily bar is normalized against a U-shaped intraday volume curve so a 10:30 AM run isn't fooled by a half-finished session. The static list in `watchlist.py` is only a fallback if the screener's sources fail or nothing passes price/RVOL; if every active name is extended, the scan sits out instead.
+
+The "not extended" rule comes from a 3-year backtest (`python backtest.py entries`): the screener's most extended candidates lost 6–10% against SPY over the following 10 days in every year tested, while the rest were roughly flat.
 
 ### 2. Agent Team (Agno framework)
 

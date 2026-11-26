@@ -611,3 +611,189 @@ class TestDynamicWatchlistFallback:
             result = get_dynamic_watchlist()
         assert "GOOD" in result
         assert result != list(STATIC_WATCHLIST)
+
+
+# ===========================================================================
+# "Not extended" filter
+# ===========================================================================
+
+import screener
+from screener import (
+    _extension_reason,
+    _filter_and_rank_detail,
+    MAX_DAY_MOVE,
+    MAX_ENTRY_GAP,
+    MAX_RVOL,
+)
+
+
+def _custom_bars(symbol: str, closes, vols) -> pd.DataFrame:
+    """Bars with explicit closes and volumes; the last bar falls on _LAST_BAR_DAY."""
+    closes = np.asarray(closes, dtype=float)
+    dates = pd.date_range("2025-01-01", periods=len(closes), freq="D")
+    return pd.DataFrame(
+        {"open": closes, "high": closes, "low": closes, "close": closes,
+         "volume": np.asarray(vols, dtype=float)},
+        index=pd.MultiIndex.from_tuples(
+            [(symbol, d) for d in dates], names=["symbol", "timestamp"]),
+    )
+
+
+def _flat(n=35, price=50.0):
+    return np.full(n, price), np.full(n, 1_000_000.0)
+
+
+def _run_detail(*dfs, now_et=None):
+    symbols = [df.index.get_level_values("symbol")[0] for df in dfs]
+    with patch("screener.StockHistoricalDataClient", return_value=_mock_bars_response(*dfs)):
+        return _filter_and_rank_detail(symbols, now_et=now_et)
+
+
+class TestExtensionReason:
+
+    def test_ordinary_candidate_is_fine(self):
+        assert _extension_reason(2.0, 0.05, None) is None
+        assert _extension_reason(2.0, None, None) is None
+
+    def test_limits_are_inclusive(self):
+        assert _extension_reason(MAX_RVOL, MAX_DAY_MOVE, MAX_ENTRY_GAP) is None
+        assert _extension_reason(MAX_RVOL, MAX_DAY_MOVE, -MAX_ENTRY_GAP) is None
+
+    def test_rvol_above_cap(self):
+        assert "RVOL" in _extension_reason(MAX_RVOL + 0.1, 0.0, None)
+
+    def test_big_up_day(self):
+        assert "signal day" in _extension_reason(2.0, MAX_DAY_MOVE + 0.01, None)
+
+    def test_big_down_day_is_not_an_extension(self):
+        """A name that fell hard is the relative-strength filter's business."""
+        assert _extension_reason(2.0, -0.40, None) is None
+
+    def test_gap_in_either_direction(self):
+        assert "since the signal-day close" in _extension_reason(2.0, 0.05, MAX_ENTRY_GAP + 0.01)
+        assert "since the signal-day close" in _extension_reason(2.0, 0.05, -MAX_ENTRY_GAP - 0.01)
+
+
+class TestExtensionFilter:
+    """Through the real stage-2 filter. No SPY bars are supplied, so the
+    relative-strength filter is skipped and only price/RVOL/extension apply."""
+
+    def test_rvol_above_cap_is_dropped_and_counted(self):
+        df = _make_bars_df("HOT", close_price=50.0, today_rvol=MAX_RVOL + 1)
+        assert _run_detail(df) == ([], 1)
+
+    def test_rvol_at_cap_passes(self):
+        df = _make_bars_df("OK", close_price=50.0, today_rvol=MAX_RVOL)
+        assert _run_detail(df) == (["OK"], 0)
+
+    def test_big_up_day_is_dropped(self):
+        closes, vols = _flat()
+        closes[-1] = 50.0 * 1.24            # +24% on the signal day
+        vols[-1] = 3_000_000.0
+        assert _run_detail(_custom_bars("PUMP", closes, vols)) == ([], 1)
+
+    def test_moderate_up_day_passes(self):
+        closes, vols = _flat()
+        closes[-1] = 50.0 * 1.12
+        vols[-1] = 3_000_000.0
+        assert _run_detail(_custom_bars("MOVE", closes, vols)) == (["MOVE"], 0)
+
+    def test_big_down_day_is_not_dropped_by_this_filter(self):
+        closes, vols = _flat()
+        closes[-1] = 50.0 * 0.76
+        vols[-1] = 3_000_000.0
+        assert _run_detail(_custom_bars("DROP", closes, vols)) == (["DROP"], 0)
+
+    def test_low_rvol_names_are_not_counted_as_extended(self):
+        df = _make_bars_df("QUIET", close_price=50.0, today_rvol=1.0)
+        assert _run_detail(df) == ([], 0)
+
+    def test_filter_runs_before_the_cap(self):
+        """Ten extended high-RVOL names must not crowd ten ordinary ones out of the list."""
+        hot = [_make_bars_df(f"HOT{i}", today_rvol=8.0 + i) for i in range(10)]
+        fine = [_make_bars_df(f"OK{i}", today_rvol=2.0 + 0.1 * i) for i in range(10)]
+        result, dropped = _run_detail(*hot, *fine)
+        assert dropped == 10
+        assert sorted(result) == sorted(f"OK{i}" for i in range(10))
+
+    # --- intraday: which day is the "signal day"? ---------------------------
+
+    def _carry_over(self, today_close, yesterday_close=50.0):
+        """Yesterday traded 3x its average; today is quiet so far."""
+        closes, vols = _flat()
+        closes[-2], closes[-1] = yesterday_close, today_close
+        vols[-2], vols[-1] = 3_000_000.0, 50_000.0
+        return _custom_bars("YEST", closes, vols)
+
+    def test_carry_over_name_still_near_yesterdays_close_passes(self):
+        assert _run_detail(self._carry_over(51.0), now_et=_et_time(10, 0)) == (["YEST"], 0)
+
+    def test_carry_over_name_that_has_run_since_is_dropped(self):
+        assert _run_detail(self._carry_over(52.0), now_et=_et_time(10, 0)) == ([], 1)   # +4%
+
+    def test_carry_over_name_that_has_fallen_since_is_dropped(self):
+        assert _run_detail(self._carry_over(48.0), now_et=_et_time(10, 0)) == ([], 1)   # -4%
+
+    def test_carry_over_judged_on_yesterdays_move(self):
+        """Yesterday was a +25% day: extended, even though today is flat."""
+        df = self._carry_over(today_close=62.5, yesterday_close=62.5)
+        assert _run_detail(df, now_et=_et_time(10, 0)) == ([], 1)
+
+    def _today_driven(self, today_close):
+        """Today's partial volume (0.5x by 10:00) scales to ~2.6x; yesterday was normal."""
+        closes, vols = _flat()
+        closes[-1] = today_close
+        vols[-1] = 500_000.0
+        return _custom_bars("MORN", closes, vols)
+
+    def test_today_driven_name_has_no_gap_test(self):
+        """Up 10% today on today's own volume: today IS the signal day, so the 3% gap
+        limit does not apply — only the 20% day-move limit does."""
+        assert _run_detail(self._today_driven(55.0), now_et=_et_time(10, 0)) == (["MORN"], 0)
+
+    def test_today_driven_name_up_too_much_is_dropped(self):
+        assert _run_detail(self._today_driven(62.0), now_et=_et_time(10, 0)) == ([], 1)
+
+    def test_early_session_rvol_spike_is_capped(self):
+        """Today's volume already 2x a full day by 10:00 scales to ~10x: extended."""
+        closes, vols = _flat()
+        vols[-1] = 2_000_000.0
+        assert _run_detail(_custom_bars("SPIKE", closes, vols), now_et=_et_time(10, 0)) == ([], 1)
+
+
+class TestWatchlistWhenEverythingIsExtended:
+
+    def _watchlist(self, *dfs):
+        symbols = {df.index.get_level_values("symbol")[0] for df in dfs}
+        with (
+            patch("screener._get_alpaca_candidates", return_value=symbols),
+            patch("screener._get_yfinance_candidates", return_value=set()),
+            patch("screener.StockHistoricalDataClient", return_value=_mock_bars_response(*dfs)),
+        ):
+            return get_dynamic_watchlist()
+
+    def test_all_extended_sits_out_instead_of_using_the_static_list(self):
+        hot = [_make_bars_df(f"HOT{i}", today_rvol=9.0) for i in range(4)]
+        assert self._watchlist(*hot) == []
+
+    def test_nothing_moving_still_falls_back_to_the_static_list(self):
+        quiet = [_make_bars_df(f"Q{i}", today_rvol=1.0) for i in range(4)]
+        assert self._watchlist(*quiet) == list(STATIC_WATCHLIST)
+
+    def test_mixed_list_returns_the_unextended_names(self):
+        result = self._watchlist(_make_bars_df("HOT", today_rvol=9.0),
+                                 _make_bars_df("OK", today_rvol=2.5))
+        assert result == ["OK"]
+
+
+def test_backtest_rule_uses_the_screener_limits():
+    """The replay and the live screener must share one set of limits."""
+    import backtest
+    frame = pd.DataFrame({
+        "day_ret": [MAX_DAY_MOVE, MAX_DAY_MOVE + 0.01, 0.05, 0.05],
+        "rvol": [MAX_RVOL, 2.0, MAX_RVOL + 0.1, 2.0],
+        "entry_gap": [MAX_ENTRY_GAP, 0.0, 0.0, -MAX_ENTRY_GAP - 0.01],
+    })
+    assert backtest._not_extended(frame).tolist() == [True, False, False, False]
+    with patch.object(screener, "MAX_RVOL", 99.0):
+        assert backtest._not_extended(frame).tolist() == [True, False, True, False]

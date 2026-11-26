@@ -85,6 +85,18 @@ _BENCHMARK = "SPY"       # Relative-strength benchmark
 _AVG_VOL_BARS = 30       # Prior bars averaged for RVOL (fixed — independent of fetch window)
 _BAR_LOOKBACK_DAYS = 70  # Calendar days fetched — covers RS lookback + 30 avg-vol bars
 
+# --- "Not extended" filter ---------------------------------------------------
+# A 3-year backtest (python backtest.py entries) found the screener's losses sit in
+# its most extended candidates: names up > ~20% on the day, trading > ~5x normal
+# volume, or that have already moved several percent since the day that flagged them
+# lost 6-10% vs SPY over the next 10 days, every year, while the rest were flat.
+# Dropping them kept ~half the candidates and beat the unfiltered pool in every year,
+# half-year and threshold combination tested. It removes harm; it does not add edge.
+# backtest.py imports these so the live rule and the replay cannot drift apart.
+MAX_RVOL = 5.0           # Drop candidates trading above 5x their average volume
+MAX_DAY_MOVE = 0.20      # Drop candidates up more than 20% on the day that flagged them
+MAX_ENTRY_GAP = 0.03     # Drop carry-over candidates now > 3% away from that day's close
+
 # --- Sector/theme overlay ---------------------------------------------------
 # Boosts are added to a candidate's RVOL percentile (0–1 scale); 0.15 moves a
 # name up ~2 spots in a full 15-name list. Both can stack (max +0.30).
@@ -329,7 +341,45 @@ def _apply_theme_overlay(
     return [sym for sym, _ in ranked]
 
 
+def _bar_move(closes, i: int) -> float | None:
+    """Close-to-close return of bar `i` (negative index from the end); None if unknown."""
+    if len(closes) < abs(i) + 1:
+        return None
+    base = float(closes.iloc[i - 1])
+    if base <= 0:
+        return None
+    return float(closes.iloc[i]) / base - 1.0
+
+
+def _extension_reason(rvol: float, signal_move: float | None,
+                      entry_gap: float | None) -> str | None:
+    """Why a candidate counts as extended, or None if it is fine to analyze.
+
+    rvol         relative volume that qualified the name
+    signal_move  close-to-close return of the day that flagged it (the "signal day")
+    entry_gap    move since the signal day's close, for a name flagged by YESTERDAY's
+                 activity and bought today; 0 / None when today is the signal day
+    Limits are inclusive (a name exactly at a limit passes). Only upside day moves
+    count: a name that fell hard is handled by the relative-strength filter.
+    """
+    if rvol > MAX_RVOL:
+        return f"RVOL {rvol:.1f}x > {MAX_RVOL:g}x"
+    if signal_move is not None and signal_move > MAX_DAY_MOVE:
+        return f"up {signal_move * 100:.0f}% on the signal day (limit {MAX_DAY_MOVE * 100:.0f}%)"
+    if entry_gap is not None and abs(entry_gap) > MAX_ENTRY_GAP:
+        return (f"moved {entry_gap * 100:+.1f}% since the signal-day close "
+                f"(limit {MAX_ENTRY_GAP * 100:.0f}%)")
+    return None
+
+
 def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list[str]:
+    """Stage 2 as a plain list of tickers — see _filter_and_rank_detail."""
+    return _filter_and_rank_detail(symbols, now_et)[0]
+
+
+def _filter_and_rank_detail(
+    symbols: list[str], now_et: datetime | None = None
+) -> tuple[list[str], int]:
     """
     Batch-fetch daily bars for candidates + SPY + sector ETFs (one Alpaca API
     call), then:
@@ -338,16 +388,22 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
         intraday-adjusted ratio (today ÷ expected session fraction) and the prior
         complete day's RVOL — see module docstring
       - Drop: price < MIN_PRICE or RVOL < MIN_RVOL
+      - Drop EXTENDED names (_extension_reason): RVOL > MAX_RVOL, up more than
+        MAX_DAY_MOVE on the day that flagged them, or — for a name flagged by
+        yesterday's activity — now more than MAX_ENTRY_GAP from yesterday's close.
+        Unlike the relative-strength filter this one is strict: it may leave nothing.
       - Drop names underperforming SPY over the trailing RS_LOOKBACK_BARS bars
         (skipped entirely if SPY data is missing or it would drop every survivor)
       - Rank by RVOL percentile + sector/theme boosts (_apply_theme_overlay),
         cap at MAX_CANDIDATES
 
     `now_et` is injectable for tests; defaults to the current Eastern time.
-    Returns a list of ticker symbols.
+    Returns (tickers, extended_dropped) — the second value is how many otherwise
+    qualifying names the extension filter removed, so the caller can tell "nothing
+    is moving" from "everything moving is extended".
     """
     if not symbols:
-        return []
+        return [], 0
 
     if now_et is None:
         now_et = datetime.now(_ET)
@@ -377,7 +433,7 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
         ).df  # MultiIndex DataFrame: (symbol, timestamp)
     except Exception as exc:
         logger.error("Alpaca bar fetch failed in screener filter: %s — passing through raw list.", exc)
-        return symbols[:MAX_CANDIDATES]
+        return symbols[:MAX_CANDIDATES], 0
 
     spy_closes = None
     try:
@@ -393,6 +449,7 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
 
     # (symbol, rvol, rel_strength) — rel_strength is None when not computable
     scored: list[tuple[str, float, float | None]] = []
+    extended: list[tuple[str, str]] = []   # (symbol, reason) dropped by the extension filter
 
     for sym in symbols:
         try:
@@ -414,6 +471,13 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
 
             rvol = today_vol / avg_vol
 
+            # For the extension filter: the "signal day" is the day whose activity
+            # qualifies the name. By default that is the last bar, and there is no
+            # gap between the signal and the entry.
+            closes = sym_bars["close"]
+            signal_move = _bar_move(closes, -1)
+            entry_gap = None
+
             # Mid-session, the last bar is today's PARTIAL bar — the plain ratio
             # understates activity. Use the better of (a) today's volume scaled up
             # by the expected session fraction and (b) the prior complete day's
@@ -430,8 +494,18 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
                 if prev_avg > 0:
                     prev_rvol = float(sym_bars["volume"].iloc[-2]) / prev_avg
                 rvol = max(adjusted_today, prev_rvol)
+                if prev_rvol > adjusted_today:
+                    # Carry-over: YESTERDAY's activity is what qualifies this name, so
+                    # yesterday is the signal day and today's price is the entry.
+                    signal_move = _bar_move(closes, -2)
+                    entry_gap = _bar_move(closes, -1)
 
             if rvol < MIN_RVOL:
+                continue
+
+            reason = _extension_reason(rvol, signal_move, entry_gap)
+            if reason:
+                extended.append((sym, reason))
                 continue
 
             # Relative strength: trailing return vs SPY over the same span.
@@ -449,6 +523,12 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
 
         except (KeyError, IndexError):
             continue  # Symbol sparse or missing from Alpaca response
+
+    if extended:
+        logger.info(
+            "Extension filter: dropped %d extended name(s) — %s",
+            len(extended), "; ".join(f"{s} ({why})" for s, why in extended),
+        )
 
     # Relative-strength filter — keep only names beating SPY. A None rel_strength
     # (not computable) passes through rather than being penalized. If the filter
@@ -476,10 +556,12 @@ def _filter_and_rank(symbols: list[str], now_et: datetime | None = None) -> list
     final = ordered[:MAX_CANDIDATES]
 
     logger.info(
-        "Screener filter (price>=%.0f, RVOL>=%.1fx, RS>=%s vs %s, theme overlay): %d/%d passed → %s",
-        MIN_PRICE, MIN_RVOL, MIN_RELATIVE_STRENGTH, _BENCHMARK, len(final), len(symbols), final,
+        "Screener filter (price>=%.0f, RVOL %.1f-%.0fx, not extended, RS>=%s vs %s, "
+        "theme overlay): %d/%d passed → %s",
+        MIN_PRICE, MIN_RVOL, MAX_RVOL, MIN_RELATIVE_STRENGTH, _BENCHMARK,
+        len(final), len(symbols), final,
     )
-    return final
+    return final, len(extended)
 
 
 # ---------------------------------------------------------------------------
@@ -515,7 +597,17 @@ def get_dynamic_watchlist() -> list[str]:
         return list(STATIC_WATCHLIST)
 
     # Stage 2 — filter and rank
-    filtered = _filter_and_rank(list(raw))
+    filtered, extended_dropped = _filter_and_rank_detail(list(raw))
+
+    if not filtered and extended_dropped:
+        # Names ARE moving, but every one of them is extended. Sitting out is the
+        # tested behaviour (the backtest simply made no trade on such days); falling
+        # back to the ~50-name static list would spend a full analysis run instead.
+        logger.warning(
+            "All %d qualifying candidate(s) were extended — no watchlist this scan.",
+            extended_dropped,
+        )
+        return []
 
     if not filtered:
         logger.warning(

@@ -612,3 +612,24 @@ class TestAddCooldownHelpers:
         with patch.object(pm_agent, "alpaca_trading_client", mock_client):
             bought = pm_agent._tickers_bought_since(datetime.now())
         assert bought == set()
+
+
+# ===========================================================================
+# run_watchlist — an empty screener result means "sit out", not "analyze nothing"
+# ===========================================================================
+
+class TestRunWatchlistEmpty:
+
+    def test_empty_watchlist_still_syncs_exits_but_runs_no_analysis(self):
+        with (
+            patch("screener.get_dynamic_watchlist", return_value=[]),
+            patch.object(pm_agent, "reconcile_broker_exits") as reconcile,
+            patch.object(pm_agent, "manage_trailing_stops") as trail,
+            patch.object(pm_agent, "_filter_recent_buys") as cooldown,
+            patch.object(pm_agent.trading_team, "print_response") as analyze,
+        ):
+            pm_agent.run_watchlist()
+        reconcile.assert_called_once()
+        trail.assert_called_once()
+        cooldown.assert_not_called()
+        analyze.assert_not_called()

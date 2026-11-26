@@ -1954,8 +1954,10 @@ def run_watchlist():
 
     The watchlist comes from the dynamic screener (market-driven, capped at 15 by RVOL).
     get_dynamic_watchlist() already falls back to the static WATCHLIST when its sources
-    fail or every candidate is filtered out; the except here only guards against the
-    screener module itself blowing up.
+    fail or nothing passes the price/RVOL filters; the except here only guards against
+    the screener module itself blowing up. It returns an EMPTY list when names are
+    moving but every one is extended — then this scan sits out (after still syncing
+    exits and ratcheting stops).
     """
     try:
         from screener import get_dynamic_watchlist
@@ -1972,6 +1974,11 @@ def run_watchlist():
     reconcile_broker_exits()
     logger.info("Ratcheting trailing stops on open positions ...")
     manage_trailing_stops()
+
+    if not watchlist:
+        logger.info(
+            "=== Watchlist Scan: every screener candidate was extended — nothing to analyze. ===")
+        return
 
     # Drop tickers already bought within the add cooldown BEFORE any analyst LLM
     # runs — execute_trade would reject the BUY anyway, so analyzing them is pure cost.

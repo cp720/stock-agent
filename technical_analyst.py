@@ -192,6 +192,279 @@ class TechnicalIndicatorResults(BaseModel):
     )
 
 
+def analyze_bars(symbol: str, bars: pd.DataFrame) -> Optional[TechnicalIndicatorResults]:
+    """Compute every indicator for one symbol from its daily OHLCV history.
+
+    `bars` is a timestamp-indexed frame with open/high/low/close/volume columns; the
+    result describes the LAST row, using only the rows supplied (no look-ahead). This
+    is the single implementation behind both the live Technical Analyst tool and the
+    backtest (backtest.py), which calls it with history truncated at each past date —
+    so the backtest scores a day exactly as the live agent would have.
+
+    Returns None when there is not enough history to warm up all indicators.
+    """
+    df = bars.copy()
+
+    # --- RSI (14) ---
+    df['RSI'] = ta.rsi(df['close'], length=14)
+
+    # --- Momentum / ROC (10) ---
+    df['Momentum'] = ta.roc(df['close'], length=10)
+
+    # --- MACD (12, 26, 9) ---
+    macd_df = ta.macd(df['close'], fast=12, slow=26, signal=9)
+    df['MACD_line']   = macd_df['MACD_12_26_9']
+    df['MACD_signal'] = macd_df['MACDs_12_26_9']
+    df['MACD_hist']   = macd_df['MACDh_12_26_9']
+
+    # --- Moving Averages ---
+    df['SMA_20'] = ta.sma(df['close'], length=20)
+    df['SMA_50'] = ta.sma(df['close'], length=50)
+
+    # --- Rolling 20-day VWAP (institutional benchmark) ---
+    typical_price = (df['high'] + df['low'] + df['close']) / 3
+    df['VWAP_20'] = (
+        (typical_price * df['volume']).rolling(20).sum()
+        / df['volume'].rolling(20).sum()
+    )
+
+    # --- ADX (14) — trend strength and directional bias ---
+    adx_df = ta.adx(df['high'], df['low'], df['close'], length=14)
+    df['ADX_14']   = adx_df['ADX_14']
+    df['DI_Plus']  = adx_df['DMP_14']   # +DI
+    df['DI_Minus'] = adx_df['DMN_14']   # -DI
+
+    # --- Bollinger Bands (20-period, 2σ) ---
+    bb_df = ta.bbands(df['close'], length=20, std=2)
+    # Column names vary by pandas-ta version (e.g. 'BBU_20_2.0' vs 'BBU_20_2.0_2.0')
+    # Use prefix lookup for version-agnostic access
+    bb_col = {c[:3]: c for c in bb_df.columns}  # {'BBU': 'BBU_...', 'BBL': 'BBL_...', ...}
+    df['BB_Upper']     = bb_df[bb_col['BBU']]
+    df['BB_Lower']     = bb_df[bb_col['BBL']]
+    df['BB_Width']     = bb_df[bb_col['BBB']]   # BBB = Bandwidth (may also appear as BBW)
+    df['BB_Percent_B'] = bb_df[bb_col['BBP']]
+
+    # BB Squeeze: True when width is in the bottom 20% of its 20-period range
+    bb_width_min = df['BB_Width'].rolling(20).min()
+    bb_width_max = df['BB_Width'].rolling(20).max()
+    bb_width_range = bb_width_max - bb_width_min
+    bb_width_pct = (df['BB_Width'] - bb_width_min) / bb_width_range.replace(0, float('nan'))
+    df['BB_Squeeze'] = bb_width_pct < 0.20
+
+    # --- OBV (On Balance Volume) ---
+    df['OBV'] = ta.obv(df['close'], df['volume'])
+
+    # 10-day OBV slope via linear regression
+    obv_recent = df['OBV'].iloc[-10:].values
+    if len(obv_recent) == 10 and not np.any(np.isnan(obv_recent)):
+        x = np.arange(10, dtype=float)
+        obv_slope_val = float(np.polyfit(x, obv_recent, 1)[0])
+    else:
+        obv_slope_val = 0.0
+
+    # --- Stochastic Oscillator (14, 3, 3) ---
+    stoch_df = ta.stoch(df['high'], df['low'], df['close'], k=14, d=3, smooth_k=3)
+    df['Stoch_K'] = stoch_df['STOCHk_14_3_3']
+    df['Stoch_D'] = stoch_df['STOCHd_14_3_3']
+
+    # --- RSI Divergence ---
+    rsi_divergence = _detect_divergence(df['close'], df['RSI'], lookback=30, peak_window=5)
+
+    # --- MACD Histogram Divergence ---
+    macd_divergence = _detect_divergence(df['close'], df['MACD_hist'], lookback=30, peak_window=5)
+
+    # ---------------------------------------------------------------
+    # Extract latest values
+    # ---------------------------------------------------------------
+    latest = df.iloc[-1]
+    latest_price  = latest['close']
+    rsi_value     = latest['RSI']
+    momentum_pct  = latest['Momentum']
+    macd_line     = latest['MACD_line']
+    macd_signal   = latest['MACD_signal']
+    macd_hist     = latest['MACD_hist']
+    sma_20        = latest['SMA_20']
+    sma_50        = latest['SMA_50']
+    vwap_20       = latest['VWAP_20']
+    adx_value     = latest['ADX_14']
+    di_plus       = latest['DI_Plus']
+    di_minus      = latest['DI_Minus']
+    bb_upper      = latest['BB_Upper']
+    bb_lower      = latest['BB_Lower']
+    bb_width      = latest['BB_Width']
+    bb_percent_b  = latest['BB_Percent_B']
+    bb_squeeze    = bool(latest['BB_Squeeze'])
+    stoch_k       = latest['Stoch_K']
+    stoch_d       = latest['Stoch_D']
+
+    # Guard against NaN (insufficient warm-up data)
+    required = [
+        rsi_value, momentum_pct, macd_line, macd_signal, macd_hist,
+        sma_20, sma_50, vwap_20, adx_value, di_plus, di_minus,
+        bb_upper, bb_lower, bb_width, bb_percent_b,
+        stoch_k, stoch_d,
+    ]
+    if any(pd.isna(v) for v in required):
+        logger.warning("Insufficient data to compute all indicators for %s — skipping.", symbol)
+        return None
+
+    # ---------------------------------------------------------------
+    # Interpret each indicator
+    # ---------------------------------------------------------------
+    rsi_signal      = "Oversold" if rsi_value < 30 else "Overbought" if rsi_value > 70 else "Neutral"
+    momentum_signal = "Positive" if momentum_pct > 0 else "Negative"
+    macd_crossover  = "Bullish" if macd_line > macd_signal else "Bearish"
+    price_vs_sma_20 = "Above" if latest_price > sma_20 else "Below"
+    price_vs_sma_50 = "Above" if latest_price > sma_50 else "Below"
+    price_vs_vwap   = "Above" if latest_price > vwap_20 else "Below"
+
+    # ADX: trend strength and direction
+    if adx_value > 25:
+        adx_trend_strength = "Strong Trend"
+        signal_confidence  = "High"
+    elif adx_value >= 20:
+        adx_trend_strength = "Moderate"
+        signal_confidence  = "Moderate"
+    else:
+        adx_trend_strength = "Ranging"
+        signal_confidence  = "Low"
+
+    adx_direction = "Bullish" if di_plus > di_minus else "Bearish"
+
+    # Bollinger Bands: price position within bands
+    if bb_percent_b > 0.80:
+        bb_signal_str = "Overbought"
+    elif bb_percent_b < 0.20:
+        bb_signal_str = "Oversold"
+    else:
+        bb_signal_str = "Neutral"
+
+    # OBV: trend and divergence vs price
+    obv_trend = "Rising" if obv_slope_val > 0 else "Falling"
+
+    if momentum_pct > 0 and obv_slope_val < 0:
+        obv_divergence = "Bearish"   # price rising, smart money selling
+    elif momentum_pct < 0 and obv_slope_val > 0:
+        obv_divergence = "Bullish"   # price falling, smart money buying
+    else:
+        obv_divergence = "None"
+
+    # Stochastic: overbought / oversold
+    if stoch_k > 80:
+        stoch_signal = "Overbought"
+    elif stoch_k < 20:
+        stoch_signal = "Oversold"
+    else:
+        stoch_signal = "Neutral"
+
+    # ---------------------------------------------------------------
+    # Reversal Alert — fires when 2+ factors converge
+    # ---------------------------------------------------------------
+    bearish_factors = []
+    bullish_factors = []
+
+    if rsi_divergence == "Bearish Divergence":
+        bearish_factors.append("RSI bearish divergence")
+    if macd_divergence == "Bearish Divergence":
+        bearish_factors.append("MACD bearish divergence")
+    if obv_divergence == "Bearish":
+        bearish_factors.append("OBV distribution")
+    if stoch_signal == "Overbought":
+        bearish_factors.append("Stochastic overbought")
+    if bb_signal_str == "Overbought":
+        bearish_factors.append("BB upper band pressure")
+
+    if rsi_divergence == "Bullish Divergence":
+        bullish_factors.append("RSI bullish divergence")
+    if macd_divergence == "Bullish Divergence":
+        bullish_factors.append("MACD bullish divergence")
+    if obv_divergence == "Bullish":
+        bullish_factors.append("OBV accumulation")
+    if stoch_signal == "Oversold":
+        bullish_factors.append("Stochastic oversold")
+    if bb_signal_str == "Oversold":
+        bullish_factors.append("BB lower band support")
+
+    if len(bearish_factors) >= 2:
+        reversal_alert = "Potential Bearish Reversal"
+        reversal_factors = ", ".join(bearish_factors)
+    elif len(bullish_factors) >= 2:
+        reversal_alert = "Potential Bullish Reversal"
+        reversal_factors = ", ".join(bullish_factors)
+    else:
+        reversal_alert = "None"
+        reversal_factors = "No converging reversal signals"
+
+    # ---------------------------------------------------------------
+    # Synthesize overall signal (score out of 8)
+    # ---------------------------------------------------------------
+    bullish_votes = sum([
+        rsi_signal != "Overbought",          # RSI not overbought = bullish
+        momentum_signal == "Positive",        # Positive ROC = bullish
+        macd_crossover == "Bullish",          # MACD above signal = bullish
+        price_vs_sma_20 == "Above",           # Price above SMA-20 = bullish
+        price_vs_sma_50 == "Above",           # Price above SMA-50 = bullish
+        price_vs_vwap == "Above",             # Price above VWAP = bullish
+        bb_percent_b > 0.50,                  # Price in upper half of BB = bullish
+        adx_direction == "Bullish",           # +DI > -DI = bullish
+    ])
+    bullish_votes = int(bullish_votes)
+    bearish_votes = 8 - bullish_votes
+
+    if bullish_votes >= 5:
+        overall_signal = "Bullish"
+    elif bearish_votes >= 5:
+        overall_signal = "Bearish"
+    else:
+        overall_signal = "Neutral"
+
+    # ---------------------------------------------------------------
+    # Build result
+    # ---------------------------------------------------------------
+    return TechnicalIndicatorResults(
+        symbol=symbol,
+        price=round(latest_price, 2),
+        rsi_value=round(rsi_value, 2),
+        rsi_signal=rsi_signal,
+        momentum_pct=round(momentum_pct, 4),
+        momentum_signal=momentum_signal,
+        macd_line=round(macd_line, 4),
+        macd_signal_line=round(macd_signal, 4),
+        macd_histogram=round(macd_hist, 4),
+        macd_crossover=macd_crossover,
+        sma_20=round(sma_20, 2),
+        sma_50=round(sma_50, 2),
+        price_vs_sma_20=price_vs_sma_20,
+        price_vs_sma_50=price_vs_sma_50,
+        vwap_20=round(vwap_20, 2),
+        price_vs_vwap=price_vs_vwap,
+        adx_value=round(adx_value, 2),
+        adx_trend_strength=adx_trend_strength,
+        di_plus=round(di_plus, 2),
+        di_minus=round(di_minus, 2),
+        adx_direction=adx_direction,
+        signal_confidence=signal_confidence,
+        bb_upper=round(bb_upper, 2),
+        bb_lower=round(bb_lower, 2),
+        bb_percent_b=round(bb_percent_b, 4),
+        bb_width=round(bb_width, 4),
+        bb_squeeze=bb_squeeze,
+        bb_signal=bb_signal_str,
+        obv_slope=round(obv_slope_val, 2),
+        obv_trend=obv_trend,
+        obv_divergence=obv_divergence,
+        stoch_k=round(stoch_k, 2),
+        stoch_d=round(stoch_d, 2),
+        stoch_signal=stoch_signal,
+        rsi_divergence=rsi_divergence,
+        macd_divergence=macd_divergence,
+        reversal_alert=reversal_alert,
+        reversal_factors=reversal_factors,
+        bullish_votes=bullish_votes,
+        overall_signal=overall_signal,
+    )
+
+
 # Most recent result per symbol, written by get_technical_indicators(). The PM's
 # deterministic decision path reads it via latest_technicals() so the conviction
 # score is computed from the SAME numbers the Technical Analyst just reported,
@@ -234,267 +507,11 @@ def get_technical_indicators(symbols: List[str]) -> List[TechnicalIndicatorResul
 
     for symbol in symbols:
         try:
-            df = bars_df.loc[symbol].copy()
-
-            # --- RSI (14) ---
-            df['RSI'] = ta.rsi(df['close'], length=14)
-
-            # --- Momentum / ROC (10) ---
-            df['Momentum'] = ta.roc(df['close'], length=10)
-
-            # --- MACD (12, 26, 9) ---
-            macd_df = ta.macd(df['close'], fast=12, slow=26, signal=9)
-            df['MACD_line']   = macd_df['MACD_12_26_9']
-            df['MACD_signal'] = macd_df['MACDs_12_26_9']
-            df['MACD_hist']   = macd_df['MACDh_12_26_9']
-
-            # --- Moving Averages ---
-            df['SMA_20'] = ta.sma(df['close'], length=20)
-            df['SMA_50'] = ta.sma(df['close'], length=50)
-
-            # --- Rolling 20-day VWAP (institutional benchmark) ---
-            typical_price = (df['high'] + df['low'] + df['close']) / 3
-            df['VWAP_20'] = (
-                (typical_price * df['volume']).rolling(20).sum()
-                / df['volume'].rolling(20).sum()
-            )
-
-            # --- ADX (14) — trend strength and directional bias ---
-            adx_df = ta.adx(df['high'], df['low'], df['close'], length=14)
-            df['ADX_14']   = adx_df['ADX_14']
-            df['DI_Plus']  = adx_df['DMP_14']   # +DI
-            df['DI_Minus'] = adx_df['DMN_14']   # -DI
-
-            # --- Bollinger Bands (20-period, 2σ) ---
-            bb_df = ta.bbands(df['close'], length=20, std=2)
-            # Column names vary by pandas-ta version (e.g. 'BBU_20_2.0' vs 'BBU_20_2.0_2.0')
-            # Use prefix lookup for version-agnostic access
-            bb_col = {c[:3]: c for c in bb_df.columns}  # {'BBU': 'BBU_...', 'BBL': 'BBL_...', ...}
-            df['BB_Upper']     = bb_df[bb_col['BBU']]
-            df['BB_Lower']     = bb_df[bb_col['BBL']]
-            df['BB_Width']     = bb_df[bb_col['BBB']]   # BBB = Bandwidth (may also appear as BBW)
-            df['BB_Percent_B'] = bb_df[bb_col['BBP']]
-
-            # BB Squeeze: True when width is in the bottom 20% of its 20-period range
-            bb_width_min = df['BB_Width'].rolling(20).min()
-            bb_width_max = df['BB_Width'].rolling(20).max()
-            bb_width_range = bb_width_max - bb_width_min
-            bb_width_pct = (df['BB_Width'] - bb_width_min) / bb_width_range.replace(0, float('nan'))
-            df['BB_Squeeze'] = bb_width_pct < 0.20
-
-            # --- OBV (On Balance Volume) ---
-            df['OBV'] = ta.obv(df['close'], df['volume'])
-
-            # 10-day OBV slope via linear regression
-            obv_recent = df['OBV'].iloc[-10:].values
-            if len(obv_recent) == 10 and not np.any(np.isnan(obv_recent)):
-                x = np.arange(10, dtype=float)
-                obv_slope_val = float(np.polyfit(x, obv_recent, 1)[0])
-            else:
-                obv_slope_val = 0.0
-
-            # --- Stochastic Oscillator (14, 3, 3) ---
-            stoch_df = ta.stoch(df['high'], df['low'], df['close'], k=14, d=3, smooth_k=3)
-            df['Stoch_K'] = stoch_df['STOCHk_14_3_3']
-            df['Stoch_D'] = stoch_df['STOCHd_14_3_3']
-
-            # --- RSI Divergence ---
-            rsi_divergence = _detect_divergence(df['close'], df['RSI'], lookback=30, peak_window=5)
-
-            # --- MACD Histogram Divergence ---
-            macd_divergence = _detect_divergence(df['close'], df['MACD_hist'], lookback=30, peak_window=5)
-
-            # ---------------------------------------------------------------
-            # Extract latest values
-            # ---------------------------------------------------------------
-            latest = df.iloc[-1]
-            latest_price  = latest['close']
-            rsi_value     = latest['RSI']
-            momentum_pct  = latest['Momentum']
-            macd_line     = latest['MACD_line']
-            macd_signal   = latest['MACD_signal']
-            macd_hist     = latest['MACD_hist']
-            sma_20        = latest['SMA_20']
-            sma_50        = latest['SMA_50']
-            vwap_20       = latest['VWAP_20']
-            adx_value     = latest['ADX_14']
-            di_plus       = latest['DI_Plus']
-            di_minus      = latest['DI_Minus']
-            bb_upper      = latest['BB_Upper']
-            bb_lower      = latest['BB_Lower']
-            bb_width      = latest['BB_Width']
-            bb_percent_b  = latest['BB_Percent_B']
-            bb_squeeze    = bool(latest['BB_Squeeze'])
-            stoch_k       = latest['Stoch_K']
-            stoch_d       = latest['Stoch_D']
-
-            # Guard against NaN (insufficient warm-up data)
-            required = [
-                rsi_value, momentum_pct, macd_line, macd_signal, macd_hist,
-                sma_20, sma_50, vwap_20, adx_value, di_plus, di_minus,
-                bb_upper, bb_lower, bb_width, bb_percent_b,
-                stoch_k, stoch_d,
-            ]
-            if any(pd.isna(v) for v in required):
-                logger.warning("Insufficient data to compute all indicators for %s — skipping.", symbol)
+            result = analyze_bars(symbol, bars_df.loc[symbol])
+            if result is None:
                 continue
-
-            # ---------------------------------------------------------------
-            # Interpret each indicator
-            # ---------------------------------------------------------------
-            rsi_signal      = "Oversold" if rsi_value < 30 else "Overbought" if rsi_value > 70 else "Neutral"
-            momentum_signal = "Positive" if momentum_pct > 0 else "Negative"
-            macd_crossover  = "Bullish" if macd_line > macd_signal else "Bearish"
-            price_vs_sma_20 = "Above" if latest_price > sma_20 else "Below"
-            price_vs_sma_50 = "Above" if latest_price > sma_50 else "Below"
-            price_vs_vwap   = "Above" if latest_price > vwap_20 else "Below"
-
-            # ADX: trend strength and direction
-            if adx_value > 25:
-                adx_trend_strength = "Strong Trend"
-                signal_confidence  = "High"
-            elif adx_value >= 20:
-                adx_trend_strength = "Moderate"
-                signal_confidence  = "Moderate"
-            else:
-                adx_trend_strength = "Ranging"
-                signal_confidence  = "Low"
-
-            adx_direction = "Bullish" if di_plus > di_minus else "Bearish"
-
-            # Bollinger Bands: price position within bands
-            if bb_percent_b > 0.80:
-                bb_signal_str = "Overbought"
-            elif bb_percent_b < 0.20:
-                bb_signal_str = "Oversold"
-            else:
-                bb_signal_str = "Neutral"
-
-            # OBV: trend and divergence vs price
-            obv_trend = "Rising" if obv_slope_val > 0 else "Falling"
-
-            if momentum_pct > 0 and obv_slope_val < 0:
-                obv_divergence = "Bearish"   # price rising, smart money selling
-            elif momentum_pct < 0 and obv_slope_val > 0:
-                obv_divergence = "Bullish"   # price falling, smart money buying
-            else:
-                obv_divergence = "None"
-
-            # Stochastic: overbought / oversold
-            if stoch_k > 80:
-                stoch_signal = "Overbought"
-            elif stoch_k < 20:
-                stoch_signal = "Oversold"
-            else:
-                stoch_signal = "Neutral"
-
-            # ---------------------------------------------------------------
-            # Reversal Alert — fires when 2+ factors converge
-            # ---------------------------------------------------------------
-            bearish_factors = []
-            bullish_factors = []
-
-            if rsi_divergence == "Bearish Divergence":
-                bearish_factors.append("RSI bearish divergence")
-            if macd_divergence == "Bearish Divergence":
-                bearish_factors.append("MACD bearish divergence")
-            if obv_divergence == "Bearish":
-                bearish_factors.append("OBV distribution")
-            if stoch_signal == "Overbought":
-                bearish_factors.append("Stochastic overbought")
-            if bb_signal_str == "Overbought":
-                bearish_factors.append("BB upper band pressure")
-
-            if rsi_divergence == "Bullish Divergence":
-                bullish_factors.append("RSI bullish divergence")
-            if macd_divergence == "Bullish Divergence":
-                bullish_factors.append("MACD bullish divergence")
-            if obv_divergence == "Bullish":
-                bullish_factors.append("OBV accumulation")
-            if stoch_signal == "Oversold":
-                bullish_factors.append("Stochastic oversold")
-            if bb_signal_str == "Oversold":
-                bullish_factors.append("BB lower band support")
-
-            if len(bearish_factors) >= 2:
-                reversal_alert = "Potential Bearish Reversal"
-                reversal_factors = ", ".join(bearish_factors)
-            elif len(bullish_factors) >= 2:
-                reversal_alert = "Potential Bullish Reversal"
-                reversal_factors = ", ".join(bullish_factors)
-            else:
-                reversal_alert = "None"
-                reversal_factors = "No converging reversal signals"
-
-            # ---------------------------------------------------------------
-            # Synthesize overall signal (score out of 8)
-            # ---------------------------------------------------------------
-            bullish_votes = sum([
-                rsi_signal != "Overbought",          # RSI not overbought = bullish
-                momentum_signal == "Positive",        # Positive ROC = bullish
-                macd_crossover == "Bullish",          # MACD above signal = bullish
-                price_vs_sma_20 == "Above",           # Price above SMA-20 = bullish
-                price_vs_sma_50 == "Above",           # Price above SMA-50 = bullish
-                price_vs_vwap == "Above",             # Price above VWAP = bullish
-                bb_percent_b > 0.50,                  # Price in upper half of BB = bullish
-                adx_direction == "Bullish",           # +DI > -DI = bullish
-            ])
-            bullish_votes = int(bullish_votes)
-            bearish_votes = 8 - bullish_votes
-
-            if bullish_votes >= 5:
-                overall_signal = "Bullish"
-            elif bearish_votes >= 5:
-                overall_signal = "Bearish"
-            else:
-                overall_signal = "Neutral"
-
-            # ---------------------------------------------------------------
-            # Build result
-            # ---------------------------------------------------------------
-            results.append(TechnicalIndicatorResults(
-                symbol=symbol,
-                price=round(latest_price, 2),
-                rsi_value=round(rsi_value, 2),
-                rsi_signal=rsi_signal,
-                momentum_pct=round(momentum_pct, 4),
-                momentum_signal=momentum_signal,
-                macd_line=round(macd_line, 4),
-                macd_signal_line=round(macd_signal, 4),
-                macd_histogram=round(macd_hist, 4),
-                macd_crossover=macd_crossover,
-                sma_20=round(sma_20, 2),
-                sma_50=round(sma_50, 2),
-                price_vs_sma_20=price_vs_sma_20,
-                price_vs_sma_50=price_vs_sma_50,
-                vwap_20=round(vwap_20, 2),
-                price_vs_vwap=price_vs_vwap,
-                adx_value=round(adx_value, 2),
-                adx_trend_strength=adx_trend_strength,
-                di_plus=round(di_plus, 2),
-                di_minus=round(di_minus, 2),
-                adx_direction=adx_direction,
-                signal_confidence=signal_confidence,
-                bb_upper=round(bb_upper, 2),
-                bb_lower=round(bb_lower, 2),
-                bb_percent_b=round(bb_percent_b, 4),
-                bb_width=round(bb_width, 4),
-                bb_squeeze=bb_squeeze,
-                bb_signal=bb_signal_str,
-                obv_slope=round(obv_slope_val, 2),
-                obv_trend=obv_trend,
-                obv_divergence=obv_divergence,
-                stoch_k=round(stoch_k, 2),
-                stoch_d=round(stoch_d, 2),
-                stoch_signal=stoch_signal,
-                rsi_divergence=rsi_divergence,
-                macd_divergence=macd_divergence,
-                reversal_alert=reversal_alert,
-                reversal_factors=reversal_factors,
-                bullish_votes=bullish_votes,
-                overall_signal=overall_signal,
-            ))
-            _TECH_CACHE[symbol.upper()] = (time.monotonic(), results[-1])
+            results.append(result)
+            _TECH_CACHE[symbol.upper()] = (time.monotonic(), result)
 
         except KeyError:
             logger.error("No data returned for symbol '%s' — it may be an invalid ticker.", symbol)
